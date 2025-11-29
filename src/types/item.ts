@@ -34,6 +34,46 @@ export interface Item {
   dateAdded: string;
   position?: number; // For drag-and-drop ordering
   barcode?: string; // Barcode for printing labels
+
+  // === FULL eBay LISTING DATA ===
+  // Primary eBay Identifiers
+  ebayListingId?: string; // itemId - unique identifier
+  ebayItemId?: string; // Alias for ebayListingId
+  ebaySku?: string; // SKU from eBay
+
+  // Complete eBay Description & Details
+  ebayFullTitle?: string; // Original eBay title
+  ebayFullDescription?: string; // Complete eBay description (HTML or text)
+  ebayCondition?: string; // Item condition (New, Like New, Good, Fair, For Parts)
+  ebayConditionID?: string; // Condition code
+  ebayListingType?: string; // FixedPriceItem, Auction, etc.
+
+  // eBay Pricing (original)
+  ebayPrice?: number; // Original eBay price
+  ebayCurrency?: string; // Currency code (USD, GBP, etc.)
+  ebayQuantity?: number; // Available quantity
+
+  // eBay Category & Taxonomy
+  ebayCategoryID?: string; // Primary category ID
+  ebayCategoryName?: string; // Primary category name
+  ebaySubcategoryID?: string; // Subcategory ID if applicable
+  ebaySubcategoryName?: string; // Subcategory name
+
+  // eBay Item Specifics (structured attributes)
+  ebayItemSpecifics?: Record<string, string | string[]>; // All item specifics (Brand, Size, Color, Material, etc.)
+
+  // eBay Images
+  ebayAllImages?: string[]; // ALL image URLs from eBay listing (for copy/paste relisting)
+  ebayPrimaryImage?: string; // First/primary image
+
+  // Additional eBay metadata
+  ebayListingStartDate?: string; // When listing was created
+  ebayListingEndDate?: string; // When listing ends/ended
+  ebayFormat?: string; // Format type
+  ebayPaymentMethods?: string[]; // Accepted payment methods
+  ebayShippingInfo?: Record<string, any>; // Shipping details
+  ebayReturnPolicy?: Record<string, any>; // Return policy details
+  ebaySellerInfo?: Record<string, any>; // Seller information
 }
 
 export interface ItemFormData {

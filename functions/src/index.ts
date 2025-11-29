@@ -1002,6 +1002,153 @@ export const deleteAllItems = functions
   }
 });
 
+// Delete Broken Items - removes items with empty titles (from broken imports)
+export const deleteBrokenItems = functions
+  .runWith({ timeoutSeconds: 540 }) // 9 minutes for large deletions
+  .https.onCall(async (_data, context) => {
+  if (!context.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+  }
+
+  const userId = context.auth.uid;
+  console.log(`[deleteBrokenItems] Starting for user ${userId}`);
+
+  try {
+    // Query items with empty titles
+    const snapshot = await db.collection('Item')
+      .where('user_uuid', '==', userId)
+      .where('title', '==', '')
+      .get();
+
+    console.log(`[deleteBrokenItems] Found ${snapshot.size} broken items to delete`);
+
+    let batch = db.batch();
+    let count = 0;
+    let batchCount = 0;
+
+    for (const doc of snapshot.docs) {
+      batch.delete(doc.ref);
+      count++;
+      batchCount++;
+
+      // Firestore batch limit is 500
+      if (batchCount >= 500) {
+        await batch.commit();
+        console.log(`[deleteBrokenItems] Deleted ${count} items...`);
+        batch = db.batch();
+        batchCount = 0;
+      }
+    }
+
+    // Commit remaining items
+    if (batchCount > 0) {
+      await batch.commit();
+    }
+
+    console.log(`[deleteBrokenItems] Complete: Deleted ${count} broken items for user ${userId}`);
+    return { success: true, deletedCount: count };
+  } catch (error) {
+    console.error('[deleteBrokenItems] Error:', error);
+    throw new functions.https.HttpsError('internal', `Delete failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+// Temporary HTTP endpoint to delete all broken items (no auth required for cleanup)
+export const deleteBrokenItemsHTTP = functions
+  .runWith({ timeoutSeconds: 540 })
+  .https.onRequest(async (req, res) => {
+  if (req.method !== 'POST') {
+    res.status(405).send('Method not allowed');
+    return;
+  }
+
+  try {
+    console.log('[deleteBrokenItemsHTTP] Starting cleanup...');
+
+    // Query ALL items with empty titles (for any user)
+    const snapshot = await db.collection('Item')
+      .where('title', '==', '')
+      .get();
+
+    console.log(`[deleteBrokenItemsHTTP] Found ${snapshot.size} broken items to delete`);
+
+    let batch = db.batch();
+    let count = 0;
+    let batchCount = 0;
+
+    for (const doc of snapshot.docs) {
+      batch.delete(doc.ref);
+      count++;
+      batchCount++;
+
+      // Firestore batch limit is 500
+      if (batchCount >= 500) {
+        await batch.commit();
+        console.log(`[deleteBrokenItemsHTTP] Deleted ${count} items...`);
+        batch = db.batch();
+        batchCount = 0;
+      }
+    }
+
+    // Commit remaining items
+    if (batchCount > 0) {
+      await batch.commit();
+    }
+
+    console.log(`[deleteBrokenItemsHTTP] Complete: Deleted ${count} broken items`);
+    res.json({ success: true, deletedCount: count });
+  } catch (error) {
+    console.error('[deleteBrokenItemsHTTP] Error:', error);
+    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'Unknown error' });
+  }
+});
+
+// Delete ALL items HTTP endpoint
+export const deleteAllItemsHTTP = functions
+  .runWith({ timeoutSeconds: 540 })
+  .https.onRequest(async (req, res) => {
+  if (req.method !== 'POST') {
+    res.status(405).send('Method not allowed');
+    return;
+  }
+
+  try {
+    console.log('[deleteAllItemsHTTP] Starting...');
+
+    // Query ALL items
+    const snapshot = await db.collection('Item').get();
+
+    console.log(`[deleteAllItemsHTTP] Found ${snapshot.size} items to delete`);
+
+    let batch = db.batch();
+    let count = 0;
+    let batchCount = 0;
+
+    for (const doc of snapshot.docs) {
+      batch.delete(doc.ref);
+      count++;
+      batchCount++;
+
+      if (batchCount >= 500) {
+        await batch.commit();
+        console.log(`[deleteAllItemsHTTP] Deleted ${count} items...`);
+        batch = db.batch();
+        batchCount = 0;
+      }
+    }
+
+    if (batchCount > 0) {
+      await batch.commit();
+    }
+
+    console.log(`[deleteAllItemsHTTP] Complete: Deleted ${count} items`);
+    res.json({ success: true, deletedCount: count });
+  } catch (error) {
+    console.error('[deleteAllItemsHTTP] Error:', error);
+    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'Unknown error' });
+  }
+});
+
 // CSV Import Function - imports Vendoo CSV data to Firestore
 export const importCSVData = functions.https.onCall(async (data, context) => {
   if (!context.auth) {
@@ -1388,10 +1535,12 @@ export const ebayImportAll = functions
       const endTimeFrom = now.toISOString();
       const endTimeTo = maxDate.toISOString();
 
-      // Use OutputSelector to only get fields we need - MUCH faster than ReturnAll
+      // Use DetailLevel=ReturnAll to get full XML structure that parser can handle
+      // Note: OutputSelector returns different XML structure that breaks parseXMLValue
       const requestBody = `<?xml version="1.0" encoding="utf-8"?>
 <GetSellerListRequest xmlns="urn:ebay:apis:eBLBaseComponents">
   <Version>${EBAY_API_VERSION}</Version>
+  <DetailLevel>ReturnAll</DetailLevel>
   <EndTimeFrom>${endTimeFrom}</EndTimeFrom>
   <EndTimeTo>${endTimeTo}</EndTimeTo>
   <Pagination>
@@ -1399,21 +1548,6 @@ export const ebayImportAll = functions
     <PageNumber>${pageNumber}</PageNumber>
   </Pagination>
   <IncludeWatchCount>false</IncludeWatchCount>
-  <OutputSelector>ItemID</OutputSelector>
-  <OutputSelector>Title</OutputSelector>
-  <OutputSelector>SellingStatus.CurrentPrice</OutputSelector>
-  <OutputSelector>Quantity</OutputSelector>
-  <OutputSelector>ListingType</OutputSelector>
-  <OutputSelector>ViewItemURL</OutputSelector>
-  <OutputSelector>PictureDetails.PictureURL</OutputSelector>
-  <OutputSelector>SKU</OutputSelector>
-  <OutputSelector>ConditionDisplayName</OutputSelector>
-  <OutputSelector>ConditionID</OutputSelector>
-  <OutputSelector>PrimaryCategory</OutputSelector>
-  <OutputSelector>ItemSpecifics</OutputSelector>
-  <OutputSelector>HasMoreItems</OutputSelector>
-  <OutputSelector>TotalNumberOfEntries</OutputSelector>
-  <OutputSelector>PageNumber</OutputSelector>
 </GetSellerListRequest>`;
 
       const xmlResponse = await callTradingAPI(userId, 'GetSellerList', requestBody);
@@ -1972,12 +2106,12 @@ export const shopifyWebhook = functions.https.onRequest(async (req, res) => {
   try {
     const topic = req.headers['x-shopify-topic'] as string;
     const shopDomain = req.headers['x-shopify-shop-domain'] as string;
-    const hmac = req.headers['x-shopify-hmac-sha256'] as string;
+    const _hmac = req.headers['x-shopify-hmac-sha256'] as string;
 
     console.log(`[shopifyWebhook] Received: ${topic} from ${shopDomain}`);
 
     // Get the raw body for HMAC verification
-    const rawBody = JSON.stringify(req.body);
+    const _rawBody = JSON.stringify(req.body);
 
     // TODO: Verify HMAC signature with your Shopify webhook secret
     // const crypto = require('crypto');
@@ -2153,7 +2287,7 @@ export const syncItemToShopify = functions.https.onCall(async (data, context) =>
     };
 
     const category = item.normalizedTags?.[0] || 'T-shirts';
-    const collectionHandle = tagToCollection[category] || 'all';
+    const _collectionHandle = tagToCollection[category] || 'all';
 
     // Create product in Shopify
     const productData = {

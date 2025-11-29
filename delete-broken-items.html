@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Delete Broken Items</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; }
+    button { padding: 15px 30px; font-size: 18px; cursor: pointer; margin: 10px; }
+    #status { margin-top: 20px; padding: 15px; border-radius: 5px; }
+    .success { background: #d4edda; color: #155724; }
+    .error { background: #f8d7da; color: #721c24; }
+    .info { background: #cce5ff; color: #004085; }
+  </style>
+</head>
+<body>
+  <h1>Delete Broken Items</h1>
+  <p>This will delete all items with empty titles (broken imports) from your Firestore database.</p>
+
+  <div id="auth-section">
+    <button onclick="signIn()">1. Sign In with Google</button>
+  </div>
+
+  <div id="delete-section" style="display:none;">
+    <p>Signed in as: <span id="user-email"></span></p>
+    <button onclick="deleteBrokenItems()" style="background: #dc3545; color: white;">2. Delete Broken Items</button>
+  </div>
+
+  <div id="status"></div>
+
+  <script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.7.0/firebase-app.js';
+    import { getAuth, signInWithPopup, GoogleAuthProvider } from 'https://www.gstatic.com/firebasejs/10.7.0/firebase-auth.js';
+    import { getFunctions, httpsCallable } from 'https://www.gstatic.com/firebasejs/10.7.0/firebase-functions.js';
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyDxhsNGBJIJC5fMTNZSmGDG9fXQBF2goGI",
+      authDomain: "closet-da8f2.firebaseapp.com",
+      projectId: "closet-da8f2",
+      storageBucket: "closet-da8f2.firebasestorage.app",
+      messagingSenderId: "303276892076",
+      appId: "1:303276892076:web:1e82db8e6e8a27def8b8fc"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const functions = getFunctions(app);
+
+    window.signIn = async function() {
+      const status = document.getElementById('status');
+      status.className = 'info';
+      status.textContent = 'Signing in...';
+
+      try {
+        const provider = new GoogleAuthProvider();
+        const result = await signInWithPopup(auth, provider);
+        document.getElementById('user-email').textContent = result.user.email;
+        document.getElementById('auth-section').style.display = 'none';
+        document.getElementById('delete-section').style.display = 'block';
+        status.className = 'success';
+        status.textContent = 'Signed in successfully! Click the delete button when ready.';
+      } catch (error) {
+        status.className = 'error';
+        status.textContent = 'Sign in failed: ' + error.message;
+      }
+    };
+
+    window.deleteBrokenItems = async function() {
+      const status = document.getElementById('status');
+      status.className = 'info';
+      status.textContent = 'Deleting broken items... This may take a few minutes for ~2400 items.';
+
+      try {
+        const deleteFn = httpsCallable(functions, 'deleteBrokenItems', { timeout: 600000 });
+        const result = await deleteFn();
+        status.className = 'success';
+        status.textContent = `Success! Deleted ${result.data.deletedCount} broken items.`;
+      } catch (error) {
+        status.className = 'error';
+        status.textContent = 'Error: ' + error.message;
+      }
+    };
+  </script>
+</body>
+</html>

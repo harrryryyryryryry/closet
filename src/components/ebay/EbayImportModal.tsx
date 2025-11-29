@@ -246,6 +246,29 @@ export const EbayImportModal = ({ open, onClose }: EbayImportModalProps) => {
     }
   };
 
+  // Delete BROKEN items (empty titles from failed imports)
+  const handleDeleteBroken = async () => {
+    if (!confirm('Delete all broken items (items with empty titles from failed imports)?')) return;
+
+    setDeleting(true);
+    setStatusMessage('Deleting broken items... This may take a few minutes.');
+    try {
+      const result = await ebayService.deleteBrokenItems();
+      if (!mountedRef.current) return;
+      setStatusMessage(`Deleted ${result.deletedCount} broken items`);
+      await useItemStore.getState().initializeStore();
+    } catch (error) {
+      console.error('[EbayImportModal] Delete broken items failed:', error);
+      if (mountedRef.current) {
+        setStatusMessage('Failed to delete broken items');
+      }
+    } finally {
+      if (mountedRef.current) {
+        setDeleting(false);
+      }
+    }
+  };
+
   // IMPORT ALL: Server-side page-by-page import with progress
   const handleImportAll = async (deleteFirst: boolean = false) => {
     if (deleteFirst && !confirm('DELETE all items and import fresh from eBay?')) return;
@@ -431,6 +454,20 @@ export const EbayImportModal = ({ open, onClose }: EbayImportModalProps) => {
           >
             <Trash2 className="mr-2 h-4 w-4" />
             Delete All Items
+          </Button>
+
+          <Button
+            onClick={handleDeleteBroken}
+            variant="secondary"
+            disabled={deleting || importing}
+            className="col-span-2 bg-yellow-600 hover:bg-yellow-700 text-white"
+          >
+            {deleting ? (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            ) : (
+              <Trash2 className="mr-2 h-4 w-4" />
+            )}
+            Delete Broken Items (Empty Titles)
           </Button>
         </div>
 

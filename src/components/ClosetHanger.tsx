@@ -2,9 +2,12 @@
 import React, { useState } from 'react';
 import type { Item, ItemTag } from '../types/item';
 import { clsx } from 'clsx';
-import { Save, X, Image as ImageIcon, Printer } from 'lucide-react';
+import { Save, X, Image as ImageIcon, Printer, Info, Copy as CopyIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { BarcodeImage } from './BarcodeImage';
+import { EbayDetailsModal } from './EbayDetailsModal';
+import { createRelistingFromItem } from '../services/relisting';
+import { useAuthStore } from '../store/useAuthStore';
 
 // Pokemon energy types for each category with border colors
 const ENERGY_TYPES: Record<ItemTag, { symbol: string; color: string; borderColor: string; name: string }> = {
@@ -42,7 +45,10 @@ export const ClosetHanger: React.FC<ClosetHangerProps> = ({
   const [editData, setEditData] = useState(item);
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
   const [showCategorySwitcher, setShowCategorySwitcher] = useState(false);
-  
+  const [showEbayDetails, setShowEbayDetails] = useState(false);
+  const [isCreatingRelisting, setIsCreatingRelisting] = useState(false);
+  const { user } = useAuthStore();
+
   // Get energy type based on primary tag
   const energyType = item.tags.length > 0 
     ? ENERGY_TYPES[item.tags[0]] 
@@ -250,6 +256,35 @@ export const ClosetHanger: React.FC<ClosetHangerProps> = ({
       toast.success(`Moved to ${ENERGY_TYPES[newCategory].name}!`);
     }
     setShowCategorySwitcher(false);
+  };
+
+  // Handle creating a relisting from eBay data
+  const handleCreateRelisting = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!user) {
+      toast.error('User not authenticated');
+      return;
+    }
+
+    try {
+      setIsCreatingRelisting(true);
+      const relistingItem = await createRelistingFromItem(item, user.id);
+
+      // In a real app, you'd save this and navigate to an edit form
+      // For now, we'll copy the data to clipboard and show a toast
+      const summary = `New relisting created:\nTitle: ${relistingItem.name}\nPrice: $${relistingItem.sellingPrice}\nBarcode: ${relistingItem.barcode}`;
+
+      await navigator.clipboard.writeText(summary);
+      toast.success('Relisting prepared! Summary copied to clipboard.');
+
+      // Log the item data for debugging
+      console.log('Relisting prepared:', relistingItem);
+    } catch (error) {
+      console.error('Failed to create relisting:', error);
+      toast.error('Failed to create relisting');
+    } finally {
+      setIsCreatingRelisting(false);
+    }
   };
 
   return (
@@ -701,6 +736,33 @@ export const ClosetHanger: React.FC<ClosetHangerProps> = ({
                   />
                 </div>
 
+                {/* eBay Details Button - If item has eBay data */}
+                {item.ebayListingId && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowEbayDetails(true);
+                    }}
+                    className="w-full rounded bg-blue-600 hover:bg-blue-700 active:bg-blue-800 px-2 py-2 text-xs font-semibold text-white transition-colors flex items-center justify-center gap-1.5 mt-2 touch-manipulation"
+                    title="View complete eBay listing data"
+                  >
+                    <Info className="h-3 w-3" />
+                    View eBay Details
+                  </button>
+                )}
+
+                {/* Relist Item Button - If item has eBay data */}
+                {item.ebayListingId && (
+                  <button
+                    onClick={handleCreateRelisting}
+                    disabled={isCreatingRelisting}
+                    className="w-full rounded bg-orange-600 hover:bg-orange-700 active:bg-orange-800 disabled:bg-orange-800 px-2 py-2 text-xs font-semibold text-white transition-colors flex items-center justify-center gap-1.5 mt-2 touch-manipulation"
+                    title="Create a new relisting from eBay data"
+                  >
+                    <CopyIcon className="h-3 w-3" />
+                    {isCreatingRelisting ? 'Creating...' : 'Relist Item'}
+                  </button>
+                )}
 
                 {/* Action Buttons - Larger touch targets for mobile */}
                 <div className="flex gap-1 mt-2 pt-2 border-t border-gray-700">
@@ -726,6 +788,14 @@ export const ClosetHanger: React.FC<ClosetHangerProps> = ({
           </div>
         </div>
       </div>
+
+      {/* eBay Details Modal */}
+      {showEbayDetails && (
+        <EbayDetailsModal
+          item={item}
+          onClose={() => setShowEbayDetails(false)}
+        />
+      )}
     </div>
   );
 };

@@ -459,6 +459,23 @@ class EbayService {
       throw error;
     }
   }
+
+  /**
+   * Delete broken items (items with empty titles from failed imports)
+   * @returns {Promise<{ success: boolean; deletedCount: number }>}
+   */
+  async deleteBrokenItems(): Promise<{ success: boolean; deletedCount: number }> {
+    try {
+      const deleteFn = httpsCallable(functions, 'deleteBrokenItems', {
+        timeout: 600000 // 10 minute timeout for large deletions
+      });
+      const result = await deleteFn();
+      return result.data as { success: boolean; deletedCount: number };
+    } catch (error) {
+      console.error('Failed to delete broken items:', error);
+      throw error;
+    }
+  }
 }
 
 /**

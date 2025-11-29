@@ -25,7 +25,7 @@ export async function fetchEbayListings(_userId: string): Promise<EbayListing[]>
   }
 
   // Map the Trading API listing format to the EbayListing type
-  // Note: Descriptions excluded from API response to reduce size
+  // Cloud Function returns FULL data including descriptions, all images, item specifics
   const mappedListings: EbayListing[] = result.listings.map((listing: any) => ({
     itemId: listing.itemId,
     title: listing.title,
@@ -36,14 +36,15 @@ export async function fetchEbayListings(_userId: string): Promise<EbayListing[]>
     quantity: listing.quantity,
     format: listing.listingType || 'FixedPrice',
     categoryName: listing.primaryCategoryName || '',
-    // Extended fields (reduced for response size)
+    // Extended fields - FULL DATA from Cloud Function
+    description: listing.description || '', // Full description (truncated if >5000 chars in Cloud Function)
     condition: listing.condition || '',
     conditionID: listing.conditionID || '',
     primaryCategoryID: listing.primaryCategoryID || '',
     primaryCategoryName: listing.primaryCategoryName || '',
-    // Backend returns essential specifics: Brand, Size, Color
+    // ALL item specifics from eBay (Brand, Size, Color, Material, etc.)
     itemSpecifics: listing.itemSpecifics || {},
-    pictureURLs: listing.pictureURLs || [],
+    pictureURLs: listing.pictureURLs || [], // ALL images for relisting
   }));
 
   console.log('[fetchEbayListings] Mapped', mappedListings.length, 'listings');
@@ -91,37 +92,61 @@ export async function importEbayItems(userId: string, listings: EbayListing[]): 
       const barcode = await generateBarcode(userId, database);
       console.log('[importEbayItems] Generated barcode:', barcode);
 
-      // Create Item document in Firestore with eBay data
-      // Note: Full descriptions excluded from API to reduce response size
+      // Create Item document in Firestore with COMPLETE eBay data for relisting
       const itemData = {
         user_uuid: userId,
         sku: listing.itemId,
         title: listing.title,
-        description: listing.title, // Use title as description (full desc too large to fetch)
-        imageUrls: listing.imageUrl ? [listing.imageUrl] : [],
+        description: listing.title,
+        imageUrls: listing.pictureURLs || (listing.imageUrl ? [listing.imageUrl] : []), // All images, not just primary
         manualPriceCents: Math.round(listing.price * 100),
         purchasePriceCents: 0,
         status: 'IN_STOCK',
-        // eBay-specific fields for relisting
-        ebayListingId: listing.itemId,
-        ebayUrl: listing.listingUrl,
+
+        // === PRIMARY eBay IDENTIFIERS ===
+        ebayListingId: listing.itemId, // Unique identifier for deduplication
+        ebayItemId: listing.itemId, // Alias
+        ebaySku: listing.itemId,
+
+        // === COMPLETE eBay LISTING DATA ===
+        ebayFullTitle: listing.title, // Original title
+        ebayFullDescription: listing.description || '', // COMPLETE description for relisting
+        ebayCondition: listing.condition || 'Not Specified',
+        ebayConditionID: listing.conditionID || '',
+        ebayListingType: listing.format || 'FixedPriceItem',
+
+        // === PRICING ===
         ebayPrice: listing.price,
         ebayCurrency: listing.currency || 'USD',
         ebayQuantity: listing.quantity || 1,
+
+        // === CATEGORY & TAXONOMY ===
+        ebayCategoryID: listing.primaryCategoryID || '',
+        ebayCategoryName: listing.primaryCategoryName || listing.categoryName || '',
+
+        // === ITEM SPECIFICS (Brand, Size, Color, Material, etc.) ===
+        ebayItemSpecifics: listing.itemSpecifics || {}, // ALL structured attributes
+
+        // === IMAGES (ALL of them for perfect relisting) ===
+        ebayAllImages: listing.pictureURLs || [], // ALL images from eBay
+        ebayPrimaryImage: listing.imageUrl || listing.pictureURLs?.[0] || '',
+
+        // === LEGACY FIELDS (keeping for backward compatibility) ===
+        ebayUrl: listing.listingUrl,
         ebayFormat: listing.format || 'FixedPriceItem',
         ebayCategory: listing.primaryCategoryName || listing.categoryName || '',
-        ebayCategoryID: listing.primaryCategoryID || '',
-        ebayCondition: listing.condition || 'Not Specified',
-        ebayConditionID: listing.conditionID || '',
-        // Item specifics (Brand, Size, Color from backend)
-        ebayItemSpecifics: listing.itemSpecifics || {},
-        ebayPictureURLs: listing.pictureURLs || (listing.imageUrl ? [listing.imageUrl] : []),
+        ebayPictureURLs: listing.pictureURLs || [],
+
+        // Standard fields
         marketplace: 'ebay',
         listingPlatforms: 'eBay',
         // Extract brand/size from item specifics
-        brand: listing.itemSpecifics?.Brand || 'Unknown',
-        size: listing.itemSpecifics?.Size || '',
-        // Standard fields
+        brand: listing.itemSpecifics?.Brand ?
+          (typeof listing.itemSpecifics.Brand === 'string' ? listing.itemSpecifics.Brand : listing.itemSpecifics.Brand[0]) :
+          'Unknown',
+        size: listing.itemSpecifics?.Size ?
+          (typeof listing.itemSpecifics.Size === 'string' ? listing.itemSpecifics.Size : listing.itemSpecifics.Size[0]) :
+          '',
         normalizedTags: ['T-shirts'], // Valid tag so items show in T-shirts gym
         barcode: barcode,
         category: 'Clothing',
