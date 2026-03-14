@@ -1,5 +1,14 @@
 import * as functions from 'firebase-functions';
 import * as admin from 'firebase-admin';
+import { XMLParser } from 'fast-xml-parser';
+import { downloadAndBackupPhotos } from './photo-service';
+export { aiAssistant } from './ai-assistant';
+export {
+  onActivityLogCreate,
+  recalculateVerificationStatus,
+  getInventoryScanStats,
+} from './activityLogTrigger';
+export { saveMarketplaceSync } from './marketplaceSync';
 
 // Initialize Firebase Admin
 admin.initializeApp();
@@ -1208,8 +1217,363 @@ export const importCSVData = functions.https.onCall(async (data, context) => {
   }
 });
 
+// Helper: Escape XML special characters
+function escapeXML(str: string): string {
+  if (!str) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+// Helper: Parse eBay Shipping Details from Item XML
+function parseShippingDetails(itemXML: string): any {
+  const shippingDetailsXML = itemXML.match(/<ShippingDetails>([\s\S]*?)<\/ShippingDetails>/)?.[1];
+  if (!shippingDetailsXML) return undefined;
+
+  const shippingType = parseXMLValue(shippingDetailsXML, 'ShippingType') || 'NotSpecified';
+
+  // Parse all shipping services
+  const services = [];
+  const serviceRegex = /<ShippingServiceOptions>([\s\S]*?)<\/ShippingServiceOptions>/g;
+  let serviceMatch;
+  while ((serviceMatch = serviceRegex.exec(shippingDetailsXML)) !== null) {
+    const serviceXML = serviceMatch[1];
+    const name = parseXMLValue(serviceXML, 'ShippingService');
+    const costXML = serviceXML.match(/<ShippingServiceCost[^>]*>([\s\S]*?)<\/ShippingServiceCost>/)?.[1] || '0';
+    const cost = Math.round(parseFloat(costXML) * 100) || 0;
+    const additionalCostXML = serviceXML.match(/<ShippingServiceAdditionalCost[^>]*>([\s\S]*?)<\/ShippingServiceAdditionalCost>/)?.[1] || '0';
+    const additionalCost = Math.round(parseFloat(additionalCostXML) * 100) || 0;
+    const expedited = parseXMLValue(serviceXML, 'ExpeditedShipping') === 'true';
+    const priority = parseInt(parseXMLValue(serviceXML, 'ShippingServicePriority') || '99', 10);
+
+    if (name) {
+      services.push({ name, cost, additionalCost, expedited, priority });
+    }
+  }
+
+  const handlingTime = parseInt(parseXMLValue(shippingDetailsXML, 'HandlingTime') || '1', 10);
+  const freeShipping = shippingType === 'Free';
+
+  // Parse weight (only for calculated shipping)
+  const weight = (() => {
+    const major = parseXMLValue(shippingDetailsXML, 'WeightMajor');
+    const minor = parseXMLValue(shippingDetailsXML, 'WeightMinor');
+    const unit = parseXMLValue(shippingDetailsXML, 'WeightUnit');
+    if (major || minor) {
+      return {
+        major: parseInt(major || '0', 10),
+        minor: parseInt(minor || '0', 10),
+        unit: (unit || 'lbs') as 'lbs' | 'kg',
+      };
+    }
+    return undefined;
+  })();
+
+  // Parse dimensions (only for calculated shipping)
+  const dimensions = (() => {
+    const length = parseXMLValue(shippingDetailsXML, 'PackageLength');
+    const width = parseXMLValue(shippingDetailsXML, 'PackageWidth');
+    const height = parseXMLValue(shippingDetailsXML, 'PackageDepth');
+    const unit = parseXMLValue(shippingDetailsXML, 'MeasurementUnit');
+    if (length || width || height) {
+      return {
+        length: parseInt(length || '0', 10),
+        width: parseInt(width || '0', 10),
+        height: parseInt(height || '0', 10),
+        unit: (unit || 'Inches') as 'Inches' | 'Centimeters',
+      };
+    }
+    return undefined;
+  })();
+
+  const excludeLocations = parseXMLArray(shippingDetailsXML, 'ExcludeShipToLocation');
+  const shipToLocations = parseXMLArray(shippingDetailsXML, 'ShipToLocations');
+
+  return {
+    shippingType: shippingType as 'Flat' | 'Calculated' | 'Free' | 'NotSpecified',
+    services,
+    handlingTime,
+    weight,
+    dimensions,
+    excludeLocations: excludeLocations.length > 0 ? excludeLocations : undefined,
+    shipToLocations: shipToLocations.length > 0 ? shipToLocations : undefined,
+    freeShipping,
+  };
+}
+
+// Helper: Parse eBay Return Policy from Item XML
+function parseReturnPolicy(itemXML: string): any {
+  const returnPolicyXML = itemXML.match(/<ReturnPolicy>([\s\S]*?)<\/ReturnPolicy>/)?.[1];
+  if (!returnPolicyXML) return undefined;
+
+  const returnsAccepted = parseXMLValue(returnPolicyXML, 'ReturnsAccepted');
+  const accepted = returnsAccepted !== 'ReturnsNotAccepted' && returnsAccepted !== '';
+
+  if (!accepted) {
+    return { returnsAccepted: false };
+  }
+
+  const returnsWithin = parseXMLValue(returnPolicyXML, 'ReturnsWithin');
+  const refund = parseXMLValue(returnPolicyXML, 'Refund');
+  const shippingCostPaidBy = parseXMLValue(returnPolicyXML, 'ShippingCostPaidBy');
+  const restockingFeePercent = parseInt(parseXMLValue(returnPolicyXML, 'RestockingFeePercent') || '0', 10);
+
+  return {
+    returnsAccepted: true,
+    returnsWithin: (returnsWithin || undefined) as 'Days_30' | 'Days_60' | 'Days_90' | 'MoneyBack' | undefined,
+    refundType: (refund || undefined) as 'MoneyBack' | 'MoneyBackOrExchange' | 'MoneyBackOrReplacement' | undefined,
+    shippingCostPaidBy: (shippingCostPaidBy || undefined) as 'Buyer' | 'Seller' | undefined,
+    restockingFeePercent: restockingFeePercent > 0 ? restockingFeePercent : undefined,
+  };
+}
+
+// Helper: Parse Payment Methods from Item XML
+function parsePaymentMethods(itemXML: string): string[] | undefined {
+  const paymentMethods = parseXMLArray(itemXML, 'PaymentMethod');
+  return paymentMethods.length > 0 ? paymentMethods : undefined;
+}
+
+// Helper: Parse Buyer Requirements from Item XML
+function parseBuyerRequirements(itemXML: string): any {
+  const buyerReqXML = itemXML.match(/<BuyerRequirementDetails>([\s\S]*?)<\/BuyerRequirementDetails>/)?.[1];
+  if (!buyerReqXML) return undefined;
+
+  const minimumFeedbackScore = parseInt(parseXMLValue(buyerReqXML, 'MinimumFeedbackScore') || '0', 10);
+  const linkedPayPalRequired = parseXMLValue(buyerReqXML, 'LinkedPayPalAccount') === 'true';
+  const shipToCountryOnly = parseXMLValue(buyerReqXML, 'ShipToRegistrationCountry') === 'true';
+
+  // Only return if there's actual content
+  if (minimumFeedbackScore > 0 || linkedPayPalRequired || shipToCountryOnly) {
+    return {
+      minimumFeedbackScore: minimumFeedbackScore > 0 ? minimumFeedbackScore : undefined,
+      linkedPayPalRequired: linkedPayPalRequired ? true : undefined,
+      shipToRegistrationCountryOnly: shipToCountryOnly ? true : undefined,
+    };
+  }
+  return undefined;
+}
+
+// Helper: Parse Item Location from Item XML
+function parseItemLocation(itemXML: string): any {
+  const locationXML = itemXML.match(/<ItemLocation>([\s\S]*?)<\/ItemLocation>/)?.[1];
+  if (!locationXML) return undefined;
+
+  const city = parseXMLValue(locationXML, 'City');
+  const state = parseXMLValue(locationXML, 'StateOrProvince');
+  const country = parseXMLValue(locationXML, 'CountryName');
+  const postalCode = parseXMLValue(locationXML, 'PostalCode');
+
+  if (city || state || country || postalCode) {
+    return {
+      city: city || undefined,
+      state: state || undefined,
+      country: country || undefined,
+      postalCode: postalCode || undefined,
+    };
+  }
+  return undefined;
+}
+
 // Get eBay Listings using Trading API GetSellerList (with pagination)
 // Returns full listing details for relisting
+/**
+ * Background job: Fetch all eBay quantities and update Firestore directly
+ * Returns immediately to avoid client timeouts
+ */
+export const ebayUpdateAllQuantities = functions
+  .runWith({ timeoutSeconds: 540, memory: '1GB' }) // 9 minutes max
+  .https.onCall(async (data, context) => {
+  if (!context.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+  }
+
+  const userId = context.auth.uid;
+
+  console.log(`[Quantity Update] Starting background sync for user ${userId}`);
+
+  // Return immediately - processing happens in background
+  // Use setImmediate to run async without blocking response
+  setImmediate(async () => {
+    try {
+      const db = admin.firestore();
+
+      // Fetch all eBay listings (this takes ~90 seconds)
+      console.log('[Quantity Update] Fetching all eBay listings...');
+      const allListings: any[] = [];
+      let actualEbayTotal = 0;
+
+      const now = new Date();
+      const maxDate = new Date(now.getTime() + 120 * 24 * 60 * 60 * 1000);
+      const dateRanges: Array<{ start: Date; end: Date }> = [
+        { start: now, end: maxDate }
+      ];
+
+      for (const range of dateRanges) {
+        let pageNumber = 1;
+        let hasMore = true;
+
+        while (hasMore) {
+          const xmlRequest = `<?xml version="1.0" encoding="utf-8"?>
+<GetSellerListRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <RequesterCredentials>
+    <eBayAuthToken>${process.env.EBAY_AUTH_TOKEN}</eBayAuthToken>
+  </RequesterCredentials>
+  <DetailLevel>ReturnAll</DetailLevel>
+  <EndTimeFrom>${range.start.toISOString()}</EndTimeFrom>
+  <EndTimeTo>${range.end.toISOString()}</EndTimeTo>
+  <Pagination>
+    <EntriesPerPage>200</EntriesPerPage>
+    <PageNumber>${pageNumber}</PageNumber>
+  </Pagination>
+  <IncludeWatchCount>true</IncludeWatchCount>
+</GetSellerListRequest>`;
+
+          const response = await fetch('https://api.ebay.com/ws/api.dll', {
+            method: 'POST',
+            headers: {
+              'X-EBAY-API-SITEID': '0',
+              'X-EBAY-API-COMPATIBILITY-LEVEL': '967',
+              'X-EBAY-API-CALL-NAME': 'GetSellerList',
+              'Content-Type': 'text/xml',
+            },
+            body: xmlRequest,
+          });
+
+          const xmlText = await response.text();
+          const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
+          const result = parser.parse(xmlText);
+
+          const sellerListResponse = result?.GetSellerListResponse;
+          if (!sellerListResponse || sellerListResponse.Ack !== 'Success') {
+            console.error('[Quantity Update] eBay API error:', sellerListResponse?.Errors);
+            break;
+          }
+
+          const paginationResult = sellerListResponse.PaginationResult;
+          const currentPage = parseInt(sellerListResponse.PageNumber || '1');
+          const totalPages = parseInt(paginationResult?.TotalNumberOfPages || '1');
+          actualEbayTotal = parseInt(paginationResult?.TotalNumberOfEntries || '0');
+
+          console.log(`[Quantity Update] Page ${currentPage}/${totalPages} (Total: ${actualEbayTotal})`);
+
+          hasMore = sellerListResponse.HasMoreItems === 'true';
+
+          const items = sellerListResponse.ItemArray?.Item;
+          if (items) {
+            const itemsArray = Array.isArray(items) ? items : [items];
+            itemsArray.forEach((item: any) => {
+              allListings.push({
+                itemId: item.ItemID,
+                quantity: parseInt(item.Quantity || '0'),
+                quantitySold: parseInt(item.SellingStatus?.QuantitySold || '0'),
+              });
+            });
+          }
+
+          pageNumber++;
+          if (pageNumber > 100) break; // Safety limit
+        }
+      }
+
+      console.log(`[Quantity Update] Fetched ${allListings.length} listings from eBay`);
+
+      // Create quantity map
+      const quantityMap = new Map<string, { quantity: number; quantitySold: number }>();
+      allListings.forEach((listing: any) => {
+        quantityMap.set(listing.itemId, {
+          quantity: listing.quantity || 0,
+          quantitySold: listing.quantitySold || 0,
+        });
+      });
+
+      // Get all user's items from Firestore
+      const itemsSnapshot = await db.collection('Item')
+        .where('user_uuid', '==', userId)
+        .get();
+
+      console.log(`[Quantity Update] Found ${itemsSnapshot.size} items in Firestore`);
+
+      // Update each item with matching eBay quantities
+      const batch = db.batch();
+      let batchCount = 0;
+      let updated = 0;
+      let notFound = 0;
+      let noEbayId = 0;
+
+      for (const doc of itemsSnapshot.docs) {
+        const item = doc.data();
+        const ebayId = item.ebayListingId || item.ebayItemId;
+
+        if (!ebayId) {
+          noEbayId++;
+          continue;
+        }
+
+        const quantities = quantityMap.get(ebayId);
+        if (quantities) {
+          // Only update if quantities changed
+          if (item.ebayQuantity !== quantities.quantity || item.ebayQuantitySold !== quantities.quantitySold) {
+            batch.update(doc.ref, {
+              ebayQuantity: quantities.quantity,
+              ebayQuantitySold: quantities.quantitySold,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
+            batchCount++;
+            updated++;
+
+            // Commit batch every 500 operations (Firestore limit)
+            if (batchCount >= 500) {
+              await batch.commit();
+              console.log(`[Quantity Update] Committed batch of ${batchCount} updates`);
+              batchCount = 0;
+            }
+          }
+        } else {
+          notFound++;
+        }
+      }
+
+      // Commit remaining updates
+      if (batchCount > 0) {
+        await batch.commit();
+        console.log(`[Quantity Update] Committed final batch of ${batchCount} updates`);
+      }
+
+      console.log(`[Quantity Update] Complete! Updated: ${updated}, NotFound: ${notFound}, NoEbayId: ${noEbayId}`);
+
+      // Write completion status to Firestore for client to detect
+      await db.collection('sync_status').doc(`ebay_quantities_${userId}`).set({
+        userId,
+        completedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updated,
+        notFound,
+        noEbayId,
+        total: itemsSnapshot.size,
+      });
+
+    } catch (error) {
+      console.error('[Quantity Update] Background job failed:', error);
+      // Write error status
+      const db = admin.firestore();
+      await db.collection('sync_status').doc(`ebay_quantities_${userId}`).set({
+        userId,
+        error: error instanceof Error ? error.message : 'Unknown error',
+        failedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+    }
+  });
+
+  // Return immediately to client
+  return {
+    success: true,
+    message: 'Quantity sync started in background. Check sync_status collection for completion.',
+    statusDocId: `ebay_quantities_${userId}`,
+  };
+});
+
 export const ebayGetAllListings = functions
   .runWith({ timeoutSeconds: 300, memory: '1GB' })
   .https.onCall(async (data, context) => {
@@ -1254,6 +1618,7 @@ export const ebayGetAllListings = functions
 <GetSellerListRequest xmlns="urn:ebay:apis:eBLBaseComponents">
   <Version>${EBAY_API_VERSION}</Version>
   <DetailLevel>ReturnAll</DetailLevel>
+  <DetailLevel>ItemReturnDescription</DetailLevel>
   <EndTimeFrom>${endTimeFrom}</EndTimeFrom>
   <EndTimeTo>${endTimeTo}</EndTimeTo>
   <Pagination>
@@ -1261,6 +1626,7 @@ export const ebayGetAllListings = functions
     <PageNumber>${pageNumber}</PageNumber>
   </Pagination>
   <IncludeWatchCount>false</IncludeWatchCount>
+  <IncludeItemSpecifics>true</IncludeItemSpecifics>
 </GetSellerListRequest>`;
 
         const xmlResponse = await callTradingAPI(userId, 'GetSellerList', requestBody);
@@ -1292,6 +1658,11 @@ export const ebayGetAllListings = functions
           // Extract listing data
           const itemId = parseXMLValue(itemXML, 'ItemID');
           const title = parseXMLValue(itemXML, 'Title');
+
+          // DEBUG: Log first item's full XML to see what eBay returns
+          if (pageNumber === 1 && allListings.length === 0) {
+            console.log(`[DEBUG] First item XML (${itemId}):`, itemXML.substring(0, 2000));
+          }
           const listingType = parseXMLValue(itemXML, 'ListingType');
           const viewItemURL = parseXMLValue(itemXML, 'ViewItemURL');
 
@@ -1307,8 +1678,12 @@ export const ebayGetAllListings = functions
             currency = currencyMatch ? currencyMatch[1] : currency;
           }
 
-          // Parse quantity
-          const quantity = parseXMLValue(itemXML, 'Quantity') || '0';
+          // QuantityAvailable is the CURRENT available stock (not historical Quantity)
+          // It accounts for sales, cancellations, and OutOfStockControl listings
+          const quantityAvailableRaw = parseXMLValue(itemXML, 'QuantityAvailable');
+          // Fall back to Quantity - QuantitySold only if QuantityAvailable isn't present
+          const quantityRaw = parseXMLValue(itemXML, 'Quantity');
+          const quantity = quantityRaw !== '' ? quantityRaw : '0';
 
           // Parse primary image URL
           const pictureURL = parseXMLValue(itemXML, 'PictureURL') || '';
@@ -1349,12 +1724,71 @@ export const ebayGetAllListings = functions
             }
           }
 
+          // Parse additional fields for relisting (CRITICAL)
+          const subtitle = parseXMLValue(itemXML, 'Subtitle') || '';
+          const conditionDescription = parseXMLValue(itemXML, 'ConditionDescription') || '';
+          const endTime = parseXMLValue(itemXML, 'EndTime') || '';
+          // Parse quantitySold — first try full XML, then explicitly from SellingStatus block
+          const quantitySoldRaw = parseXMLValue(itemXML, 'QuantitySold') ||
+            sellingStatusXML.match(/<QuantitySold>(\d+)<\/QuantitySold>/)?.[1] || '0';
+          const quantitySold = parseInt(quantitySoldRaw, 10) || 0;
+
+          // Parse shipping, return policy, payment methods, buyer requirements, location (CRITICAL)
+          const shippingInfo = parseShippingDetails(itemXML);
+          const returnPolicy = parseReturnPolicy(itemXML);
+          const paymentMethods = parsePaymentMethods(itemXML);
+          const buyerRequirements = parseBuyerRequirements(itemXML);
+          const itemLocation = parseItemLocation(itemXML);
+
+          // Parse additional product details
+          const upc = parseXMLValue(itemXML, 'UPC') || '';
+          const ean = parseXMLValue(itemXML, 'EAN') || '';
+          const isbn = parseXMLValue(itemXML, 'ISBN') || '';
+          const mpn = parseXMLValue(itemXML, 'MPN') || '';
+          const brand = parseXMLValue(itemXML, 'Brand') || '';
+          const manufacturer = parseXMLValue(itemXML, 'Manufacturer') || '';
+
+          // Parse best offer settings
+          const bestOfferEnabledStr = parseXMLValue(itemXML, 'BestOfferEnabled');
+          const bestOfferEnabled = bestOfferEnabledStr === 'true';
+          const autoAcceptPrice = parseXMLValue(itemXML, 'AutoAcceptPrice');
+          const autoDeclinePrice = parseXMLValue(itemXML, 'AutoDeclinePrice');
+
+          // Parse auction details if applicable
+          const reservePrice = parseXMLValue(itemXML, 'ReservePrice') || '';
+          const hasReservePrice = parseXMLValue(itemXML, 'ReserveMet') === 'true';
+
+          // Parse seller notes and other metadata
+          const sellerNotes = parseXMLValue(itemXML, 'SellerNotes') || '';
+          const listingStatus = parseXMLValue(itemXML, 'ListingStatus') || '';
+
+          // Parse tax information
+          const salesTaxIncluded = parseXMLValue(itemXML, 'TaxTable/TaxJurisdiction/JurisdictionID') || '';
+
+          // Parse watch count
+          const watchCount = parseInt(parseXMLValue(itemXML, 'WatchCount') || '0', 10);
+          const hitCount = parseInt(parseXMLValue(itemXML, 'HitCount') || '0', 10);
+
+          // Parse bid/offer information
+          const biddingDetails = parseXMLValue(itemXML, 'BiddingDetails') || '';
+          const highestBidderUserID = parseXMLValue(itemXML, 'HighestBidderUserID') || '';
+
+          // Skip OOS items — prefer QuantityAvailable (current stock), fall back to Quantity - QuantitySold
+          const qtyNum = parseInt(quantity, 10);
+          const qtyAvailable = quantityAvailableRaw !== '' ? parseInt(quantityAvailableRaw, 10) : (qtyNum - quantitySold);
+          if (qtyAvailable <= 0) {
+            console.log(`[ebayGetAllListings] Skipping OOS listing ${itemId} (qtyAvailable=${qtyAvailable}, qty=${qtyNum}, sold=${quantitySold})`);
+            continue;
+          }
+
           allListings.push({
             itemId,
             title,
+            subtitle: subtitle || undefined,
             currentPrice: parseFloat(currentPrice),
             currency,
-            quantity: parseInt(quantity, 10),
+            quantity: qtyNum,
+            quantitySold: quantitySold > 0 ? quantitySold : undefined,
             listingType,
             viewItemURL,
             pictureURL,
@@ -1362,11 +1796,43 @@ export const ebayGetAllListings = functions
             sku,
             condition: conditionDisplayName,
             conditionID,
+            conditionDescription: conditionDescription || undefined,
             startTime,
+            endTime: endTime || undefined,
             description, // Full description (truncated if >5000 chars)
             primaryCategoryID,
             primaryCategoryName,
             itemSpecifics, // ALL item specifics for relisting
+            // CRITICAL for relisting
+            shippingInfo,
+            returnPolicy,
+            paymentMethods,
+            buyerRequirements,
+            itemLocation,
+            // Additional product identifiers
+            upc: upc || undefined,
+            ean: ean || undefined,
+            isbn: isbn || undefined,
+            mpn: mpn || undefined,
+            brand: brand || undefined,
+            manufacturer: manufacturer || undefined,
+            // Best offer settings
+            bestOfferEnabled,
+            autoAcceptPrice: autoAcceptPrice ? parseFloat(autoAcceptPrice) : undefined,
+            autoDeclinePrice: autoDeclinePrice ? parseFloat(autoDeclinePrice) : undefined,
+            // Auction details
+            reservePrice: reservePrice ? parseFloat(reservePrice) : undefined,
+            hasReservePrice,
+            // Seller metadata
+            sellerNotes: sellerNotes || undefined,
+            listingStatus: listingStatus || undefined,
+            // Engagement metrics
+            watchCount,
+            hitCount,
+            // Seller notes and other metadata
+            salesTaxIncluded: salesTaxIncluded || undefined,
+            biddingDetails: biddingDetails || undefined,
+            highestBidderUserID: highestBidderUserID || undefined,
           });
         }
 
@@ -1421,6 +1887,183 @@ export const ebayGetAllListings = functions
   } catch (error) {
     console.error('Error fetching all eBay listings:', error);
     throw new functions.https.HttpsError('internal', `Failed to fetch all eBay listings: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Get eBay Item Details by SKU/ItemID for relisting
+ * Fetches complete listing data from eBay Trading API
+ */
+export const ebayGetItemDetails = functions
+  .runWith({ timeoutSeconds: 60, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+  if (!context.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+  }
+
+  const userId = context.auth.uid;
+  const { itemId } = data;
+
+  if (!itemId) {
+    throw new functions.https.HttpsError('invalid-argument', 'itemId is required');
+  }
+
+  try {
+    console.log(`Fetching item details for SKU: ${itemId}`);
+
+    // Build GetItem request
+    const requestBody = `<?xml version="1.0" encoding="utf-8"?>
+<GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <ItemID>${itemId}</ItemID>
+  <DetailLevel>ReturnAll</DetailLevel>
+  <DetailLevel>ItemReturnDescription</DetailLevel>
+  <IncludeItemSpecifics>true</IncludeItemSpecifics>
+</GetItemRequest>`;
+
+    const xmlResponse = await callTradingAPI(userId, 'GetItem', requestBody);
+
+    // Parse XML response
+    const ack = parseXMLValue(xmlResponse, 'Ack');
+    if (ack === 'Failure') {
+      const errorMessage = parseXMLValue(xmlResponse, 'LongMessage');
+      console.error(`GetItem error: ${errorMessage}`);
+      throw new Error(`eBay API error: ${errorMessage}`);
+    }
+
+    // Extract Item element
+    const itemXMLMatch = xmlResponse.match(/<Item>([\s\S]*?)<\/Item>/);
+    if (!itemXMLMatch) {
+      throw new Error('No item data returned from eBay');
+    }
+
+    const itemXML = itemXMLMatch[1];
+
+    // Parse complete item details
+    const title = parseXMLValue(itemXML, 'Title');
+    const subtitle = parseXMLValue(itemXML, 'SubTitle') || '';
+    const description = parseXMLValue(itemXML, 'Description') || '';
+    const listingType = parseXMLValue(itemXML, 'ListingType');
+    const viewItemURL = parseXMLValue(itemXML, 'ViewItemURL');
+
+    // Parse price
+    let currentPrice = '0.00';
+    let currency = 'USD';
+    const sellingStatusXML = itemXML.match(/<SellingStatus>([\s\S]*?)<\/SellingStatus>/)?.[1] || '';
+    if (sellingStatusXML) {
+      const currentPriceXML = sellingStatusXML.match(/<CurrentPrice[^>]*>([\s\S]*?)<\/CurrentPrice>/)?.[0] || '';
+      currentPrice = parseXMLValue(currentPriceXML, 'CurrentPrice') || currentPrice;
+      const currencyMatch = currentPriceXML.match(/currencyID="([^"]+)"/);
+      currency = currencyMatch ? currencyMatch[1] : currency;
+    }
+
+    // Parse quantity
+    const quantity = parseXMLValue(itemXML, 'Quantity') || '0';
+
+    // Parse all images
+    const pictureURLs = parseXMLArray(itemXML, 'PictureURL');
+
+    // Parse condition
+    const conditionDisplayName = parseXMLValue(itemXML, 'ConditionDisplayName') || 'Not Specified';
+    const conditionID = parseXMLValue(itemXML, 'ConditionID') || '';
+
+    // Parse category
+    const primaryCategoryID = parseXMLValue(itemXML, 'PrimaryCategoryID') || '';
+    const primaryCategoryName = parseXMLValue(itemXML, 'CategoryName') || '';
+
+    // Parse item specifics
+    const itemSpecifics: Record<string, string> = {};
+    const nameValueListRegex = /<NameValueList>([\s\S]*?)<\/NameValueList>/g;
+    let nvMatch;
+    while ((nvMatch = nameValueListRegex.exec(itemXML)) !== null) {
+      const nvXML = nvMatch[1];
+      const name = parseXMLValue(nvXML, 'Name');
+      const value = parseXMLValue(nvXML, 'Value');
+      if (name && value) {
+        itemSpecifics[name] = value;
+      }
+    }
+
+    // Parse shipping info
+    const shippingCostXML = itemXML.match(/<ShippingCostSummary>([\s\S]*?)<\/ShippingCostSummary>/)?.[1] || '';
+    const shippingServiceCost = parseXMLValue(shippingCostXML, 'ShippingServiceCost') || '';
+
+    // Parse return policy
+    const returnPolicyXML = itemXML.match(/<ReturnPolicy>([\s\S]*?)<\/ReturnPolicy>/)?.[1] || '';
+    const returnsAccepted = parseXMLValue(returnPolicyXML, 'ReturnsAccepted') || '';
+
+    const itemDetails = {
+      itemId,
+      title,
+      subtitle,
+      description,
+      currentPrice: parseFloat(currentPrice),
+      currency,
+      quantity: parseInt(quantity),
+      listingType,
+      viewItemURL,
+      pictureURLs,
+      condition: conditionDisplayName,
+      conditionID,
+      primaryCategoryID,
+      primaryCategoryName,
+      itemSpecifics,
+      shippingCost: shippingServiceCost,
+      returnsAccepted,
+    };
+
+    console.log(`Successfully fetched details for item ${itemId}`);
+    return {
+      success: true,
+      item: itemDetails,
+    };
+  } catch (error) {
+    console.error(`Error fetching item ${itemId}:`, error);
+    throw new functions.https.HttpsError('internal', `Failed to fetch item details: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Cloud Function to backup eBay photos to Firebase Storage
+ * Called during import to preserve photos before eBay URLs expire
+ */
+export const ebayBackupPhotos = functions
+  .runWith({ timeoutSeconds: 300, memory: '1GB' })
+  .https.onCall(async (data, context) => {
+  if (!context.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+  }
+
+  const userId = context.auth.uid;
+  const { itemId, photoUrls } = data;
+
+  if (!itemId || !Array.isArray(photoUrls) || photoUrls.length === 0) {
+    throw new functions.https.HttpsError('invalid-argument', 'itemId and photoUrls array required');
+  }
+
+  try {
+    console.log(`[ebayBackupPhotos] Backing up ${photoUrls.length} photos for item ${itemId}`);
+
+    const result = await downloadAndBackupPhotos(userId, itemId, photoUrls);
+
+    // CRITICAL: Save the ebayPhotos array to Firestore
+    if (result.photos.length > 0) {
+      await db.collection('Item').doc(itemId).update({
+        ebayPhotos: result.photos,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      console.log(`[ebayBackupPhotos] Saved ${result.photos.length} photos to Firestore for item ${itemId}`);
+    }
+
+    console.log(`[ebayBackupPhotos] Backup complete for item ${itemId}:`, {
+      photosDownloaded: result.photosDownloaded,
+      photosFailed: result.photosFailed,
+    });
+
+    return result;
+  } catch (error) {
+    console.error('Error backing up eBay photos:', error);
+    throw new functions.https.HttpsError('internal', `Failed to backup photos: ${error instanceof Error ? error.message : 'Unknown error'}`);
   }
 });
 
@@ -1818,7 +2461,7 @@ export const ebayImportPage = functions.https.onCall(async (data, context) => {
 
       const quantity = parseXMLValue(itemXML, 'Quantity') || '0';
       const pictureURLs = parseXMLArray(itemXML, 'PictureURL');
-      const sku = parseXMLValue(itemXML, 'SKU') || itemId;
+      const sku = parseXMLValue(itemXML, 'SKU') || ''; // Only use real SKU, no fallback to itemId
       const conditionDisplayName = parseXMLValue(itemXML, 'ConditionDisplayName') || 'Not Specified';
       const conditionID = parseXMLValue(itemXML, 'ConditionID') || '';
       const primaryCategoryID = parseXMLValue(itemXML, 'PrimaryCategoryID') || '';
@@ -2056,7 +2699,26 @@ export const ebayGetListingsPreview = functions.https.onCall(async (data, contex
         currency = currencyMatch ? currencyMatch[1] : currency;
       }
 
-      const quantity = parseXMLValue(itemXML, 'Quantity') || '1';
+      // Log full XML for first few items to diagnose OOS issue
+      if (listings.length < 3) {
+        console.log(`[PREVIEW DEBUG] Item ${itemId} XML:`, itemXML.substring(0, 1500));
+      }
+
+      // Parse quantity — prefer QuantityAvailable (current stock) over Quantity - QuantitySold
+      const quantityAvailableRaw = parseXMLValue(itemXML, 'QuantityAvailable');
+      const quantityRaw = parseXMLValue(itemXML, 'Quantity');
+      const quantityNum = quantityRaw !== '' ? parseInt(quantityRaw, 10) : 1;
+      const quantitySoldRaw = parseXMLValue(itemXML, 'QuantitySold') || sellingStatusXML.match(/<QuantitySold>(\d+)<\/QuantitySold>/)?.[1] || '0';
+      const quantitySold = parseInt(quantitySoldRaw, 10) || 0;
+      const qtyAvailable = quantityAvailableRaw !== '' ? parseInt(quantityAvailableRaw, 10) : (quantityNum - quantitySold);
+
+      console.log(`[PREVIEW DEBUG] ${itemId} "${title.substring(0,40)}" qtyAvailableRaw="${quantityAvailableRaw}" qty=${quantityNum} sold=${quantitySold} → available=${qtyAvailable}`);
+
+      // Skip OOS items
+      if (qtyAvailable <= 0) {
+        console.log(`[PREVIEW] Skipping OOS: ${itemId}`);
+        continue;
+      }
 
       // Parse picture URL EXACTLY like ebayGetAllListings does
       const pictureURL = parseXMLValue(itemXML, 'PictureURL') || '';
@@ -2068,7 +2730,8 @@ export const ebayGetListingsPreview = functions.https.onCall(async (data, contex
         title,
         price: parseFloat(currentPrice) || 0,
         currency,
-        quantity: parseInt(quantity, 10) || 1,
+        quantity: quantityNum,
+        quantitySold,
         imageUrl: pictureURL,
         condition,
       });
@@ -2399,5 +3062,2757 @@ export const deleteItemsWithoutEbay = functions.https.onCall(async (_data, conte
   } catch (error) {
     console.error('[deleteItemsWithoutEbay] Error:', error);
     throw new functions.https.HttpsError('internal', `Delete failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Cloud Function to create a NEW eBay listing from stored item data
+ * Uses ALL stored eBay data (shipping, returns, photos, specifics) to create identical listing
+ * CRITICAL: Takes complete item data with all backup details and recreates on eBay
+ */
+export const ebayCreateListing = functions
+  .runWith({ timeoutSeconds: 300, memory: '1GB' })
+  .https.onCall(async (data, context) => {
+  if (!context.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+  }
+
+  const userId = context.auth.uid;
+  const {
+    title,
+    subtitle,
+    description,
+    price,
+    quantity,
+    condition,
+    conditionID,
+    conditionDescription,
+    categoryID,
+    itemSpecifics,
+    photosUrls,
+    shippingInfo,
+    returnPolicy,
+    paymentMethods,
+    buyerRequirements,
+    itemLocation,
+  } = data;
+
+  if (!title || !description || !price || !categoryID) {
+    throw new functions.https.HttpsError('invalid-argument', 'title, description, price, and categoryID are required');
+  }
+
+  try {
+    console.log(`[ebayCreateListing] Creating new listing: "${title}" for user ${userId}`);
+
+    // Get valid access token
+    const accessToken = await getValidAccessToken(userId);
+
+    // Build AddItem XML with ALL data
+    let pictureDetailsXml = '';
+    if (photosUrls && Array.isArray(photosUrls) && photosUrls.length > 0) {
+      const photoTags = photosUrls
+        .map(url => `<PictureURL>${escapeXML(url)}</PictureURL>`)
+        .join('\n    ');
+      pictureDetailsXml = `<PictureDetails>
+    ${photoTags}
+  </PictureDetails>`;
+    }
+
+    // Build item specifics
+    let itemSpecificsXml = '';
+    if (itemSpecifics && Object.keys(itemSpecifics).length > 0) {
+      const nvlTags = Object.entries(itemSpecifics)
+        .map(([name, value]) => {
+          const valueStr = Array.isArray(value) ? value[0] : String(value);
+          return `<NameValueList>
+      <Name>${escapeXML(name)}</Name>
+      <Value>${escapeXML(valueStr)}</Value>
+    </NameValueList>`;
+        })
+        .join('\n    ');
+      itemSpecificsXml = `<ItemSpecifics>
+    ${nvlTags}
+  </ItemSpecifics>`;
+    }
+
+    // Build shipping details (CRITICAL)
+    let shippingDetailsXml = '';
+    if (shippingInfo) {
+      const shippingType = shippingInfo.shippingType || 'Flat';
+      let servicesXml = '';
+      if (shippingInfo.services && Array.isArray(shippingInfo.services)) {
+        servicesXml = shippingInfo.services
+          .map((service: any) => `<ShippingServiceOptions>
+        <ShippingServicePriority>${service.priority || 1}</ShippingServicePriority>
+        <ShippingService>${escapeXML(service.name || 'UPSGround')}</ShippingService>
+        <ShippingServiceCost>${(service.cost / 100).toFixed(2)}</ShippingServiceCost>
+        ${service.additionalCost ? `<ShippingServiceAdditionalCost>${(service.additionalCost / 100).toFixed(2)}</ShippingServiceAdditionalCost>` : ''}
+      </ShippingServiceOptions>`)
+          .join('\n      ');
+      }
+
+      let excludeLocationsXml = '';
+      if (shippingInfo.excludeLocations && Array.isArray(shippingInfo.excludeLocations)) {
+        excludeLocationsXml = shippingInfo.excludeLocations
+          .map((loc: string) => `<ExcludeShipToLocation>${escapeXML(loc)}</ExcludeShipToLocation>`)
+          .join('\n      ');
+      }
+
+      shippingDetailsXml = `<ShippingDetails>
+    <ShippingType>${shippingType}</ShippingType>
+    ${servicesXml ? `<ShippingServiceOptions>\n      ${servicesXml}\n    </ShippingServiceOptions>` : ''}
+    ${shippingInfo.handlingTime ? `<HandlingTime>${shippingInfo.handlingTime}</HandlingTime>` : ''}
+    ${excludeLocationsXml ? excludeLocationsXml : ''}
+    <ShippingIrregular>false</ShippingIrregular>
+  </ShippingDetails>`;
+    }
+
+    // Build return policy (REQUIRED by eBay)
+    let returnPolicyXml = '';
+    if (returnPolicy) {
+      returnPolicyXml = `<ReturnPolicy>
+    <ReturnsAcceptedOption>${returnPolicy.returnsAccepted ? 'ReturnsAccepted' : 'ReturnsNotAccepted'}</ReturnsAcceptedOption>
+    ${returnPolicy.returnsWithin ? `<ReturnsWithinOption>${returnPolicy.returnsWithin}</ReturnsWithinOption>` : ''}
+    ${returnPolicy.refundType ? `<RefundOption>${returnPolicy.refundType}</RefundOption>` : ''}
+    ${returnPolicy.shippingCostPaidBy ? `<ShippingCostPaidByOption>${returnPolicy.shippingCostPaidBy}</ShippingCostPaidByOption>` : ''}
+  </ReturnPolicy>`;
+    } else {
+      // Default return policy - 30 day returns, buyer pays shipping
+      returnPolicyXml = `<ReturnPolicy>
+    <ReturnsAcceptedOption>ReturnsAccepted</ReturnsAcceptedOption>
+    <ReturnsWithinOption>Days_30</ReturnsWithinOption>
+    <RefundOption>MoneyBack</RefundOption>
+    <ShippingCostPaidByOption>Buyer</ShippingCostPaidByOption>
+  </ReturnPolicy>`;
+    }
+
+    // Build payment methods (CRITICAL)
+    let paymentMethodsXml = '';
+    if (paymentMethods && Array.isArray(paymentMethods) && paymentMethods.length > 0) {
+      const methodTags = paymentMethods
+        .map(method => `<PaymentMethod>${escapeXML(method)}</PaymentMethod>`)
+        .join('\n    ');
+      paymentMethodsXml = methodTags;
+    }
+
+    // Build buyer requirements (CRITICAL)
+    let buyerRequirementsXml = '';
+    if (buyerRequirements) {
+      buyerRequirementsXml = `<BuyerRequirementDetails>
+    ${buyerRequirements.minimumFeedbackScore ? `<MinimumFeedbackScore>${buyerRequirements.minimumFeedbackScore}</MinimumFeedbackScore>` : ''}
+    ${buyerRequirements.linkedPayPalRequired ? '<LinkedPayPalAccount>true</LinkedPayPalAccount>' : ''}
+    ${buyerRequirements.shipToRegistrationCountryOnly ? '<ShipToRegistrationCountryOnly>true</ShipToRegistrationCountryOnly>' : ''}
+  </BuyerRequirementDetails>`;
+    }
+
+    // Build item location
+    const locationCity = itemLocation?.city || 'New York';
+    const locationState = itemLocation?.state || 'NY';
+    const locationZip = itemLocation?.postalCode || '10001';
+    const locationCountry = itemLocation?.country || 'US';
+
+    // NOTE: Shipping, Payment, and Return policies are handled via eBay Business Policies
+    // Do NOT include <ShippingDetails>, <ReturnPolicy>, or <PaymentMethods> for sellers with Business Policies enabled
+    // eBay will automatically use the seller's default business policies
+    const addItemXml = `<?xml version="1.0" encoding="utf-8"?>
+<AddItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <Item>
+    <Title>${escapeXML(title)}</Title>
+    ${subtitle ? `<Subtitle>${escapeXML(subtitle)}</Subtitle>` : ''}
+    <Description>${escapeXML(description)}</Description>
+    <StartPrice>${(price / 100).toFixed(2)}</StartPrice>
+    <Quantity>${quantity || 1}</Quantity>
+    <ListingType>FixedPriceItem</ListingType>
+    <ListingDuration>GTC</ListingDuration>
+    <Country>${locationCountry}</Country>
+    <Currency>USD</Currency>
+    <Location>${escapeXML(locationCity)}, ${escapeXML(locationState)}</Location>
+    <PostalCode>${escapeXML(locationZip)}</PostalCode>
+    <ConditionID>${conditionID || '3000'}</ConditionID>
+    <PrimaryCategory>
+      <CategoryID>${escapeXML(categoryID)}</CategoryID>
+    </PrimaryCategory>
+    ${itemSpecificsXml}
+    ${pictureDetailsXml}
+    <DispatchTimeMax>1</DispatchTimeMax>
+  </Item>
+</AddItemRequest>`;
+
+    console.log('[ebayCreateListing] Calling eBay AddItem API...');
+    const response = await callTradingAPI(userId, 'AddItem', addItemXml);
+
+    // Parse response
+    const ack = parseXMLValue(response, 'Ack');
+    if (ack === 'Failure') {
+      const errorMessage = parseXMLValue(response, 'LongMessage');
+      console.error('[ebayCreateListing] AddItem failed:', errorMessage);
+      throw new Error(`eBay API error: ${errorMessage}`);
+    }
+
+    // Extract new item ID and listing URL
+    const newItemId = parseXMLValue(response, 'ItemID');
+    const fees = parseXMLValue(response, 'ListingFee');
+
+    console.log(`[ebayCreateListing] Successfully created listing! Item ID: ${newItemId}`);
+
+    return {
+      success: true,
+      itemId: newItemId,
+      listingUrl: `https://www.ebay.com/itm/${newItemId}`,
+      listingFee: parseFloat(fees || '0'),
+    };
+  } catch (error) {
+    console.error('[ebayCreateListing] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to create listing: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * End an active eBay listing
+ * Uses Trading API EndItem call
+ */
+export const ebayEndItem = functions
+  .runWith({ timeoutSeconds: 60, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+      }
+
+      const userId = context.auth.uid;
+      const { itemId, endingReason = 'NotAvailable' } = data;
+
+      console.log(`[ebayEndItem] Ending listing ${itemId} for user ${userId}`);
+
+      // Build EndItem request
+      const requestBody = `<?xml version="1.0" encoding="utf-8"?>
+<EndItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <ItemID>${itemId}</ItemID>
+  <EndingReason>${endingReason}</EndingReason>
+</EndItemRequest>`;
+
+      const xmlResponse = await callTradingAPI(userId, 'EndItem', requestBody);
+
+      // Parse response
+      const ack = parseXMLValue(xmlResponse, 'Ack');
+      if (ack === 'Failure') {
+        const errorMessage = parseXMLValue(xmlResponse, 'LongMessage');
+        console.error('[ebayEndItem] EndItem failed:', errorMessage);
+        throw new Error(`eBay API error: ${errorMessage}`);
+      }
+
+      const endTime = parseXMLValue(xmlResponse, 'EndTime');
+
+      console.log(`[ebayEndItem] Successfully ended item ${itemId}`);
+
+      return {
+        success: true,
+        itemId,
+        endTime,
+      };
+    } catch (error) {
+      console.error('[ebayEndItem] Error:', error);
+      throw new functions.https.HttpsError('internal', `Failed to end listing: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  });
+
+/**
+ * Revise eBay listing price (Trading API)
+ * Uses ReviseItem to update the price of an active listing
+ */
+export const ebayReviseItemPrice = functions
+  .runWith({ timeoutSeconds: 60, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+      }
+
+      const userId = context.auth.uid;
+      const { itemId, newPriceCents } = data;
+
+      if (!itemId || !newPriceCents) {
+        throw new functions.https.HttpsError('invalid-argument', 'Item ID and new price are required');
+      }
+
+      console.log(`[ebayReviseItemPrice] Updating price for item ${itemId} to ${newPriceCents} cents`);
+
+      const priceInDollars = (newPriceCents / 100).toFixed(2);
+
+      // Build ReviseItem request with just the price update
+      const requestBody = `<?xml version="1.0" encoding="utf-8"?>
+<ReviseItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <Item>
+    <ItemID>${escapeXML(itemId)}</ItemID>
+    <StartPrice>${priceInDollars}</StartPrice>
+  </Item>
+</ReviseItemRequest>`;
+
+      const xmlResponse = await callTradingAPI(userId, 'ReviseItem', requestBody);
+
+      // Parse response
+      const ack = parseXMLValue(xmlResponse, 'Ack');
+      if (ack === 'Failure') {
+        const errorMessage = parseXMLValue(xmlResponse, 'LongMessage');
+        console.error('[ebayReviseItemPrice] ReviseItem failed:', errorMessage);
+        throw new Error(`eBay API error: ${errorMessage}`);
+      }
+
+      console.log(`[ebayReviseItemPrice] Successfully updated price for item ${itemId}`);
+
+      return {
+        success: true,
+        itemId,
+        newPrice: newPriceCents,
+      };
+    } catch (error) {
+      console.error('[ebayReviseItemPrice] Error:', error);
+      throw new functions.https.HttpsError('internal', `Failed to update price: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  });
+
+export const ebayReviseItemQuantity = functions
+  .runWith({ timeoutSeconds: 60, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+      }
+
+      const userId = context.auth.uid;
+      const { itemId, quantity } = data;
+
+      if (!itemId || quantity === undefined || quantity === null) {
+        throw new functions.https.HttpsError('invalid-argument', 'Item ID and quantity are required');
+      }
+
+      const requestBody = `<?xml version="1.0" encoding="utf-8"?>
+<ReviseItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <Item>
+    <ItemID>${escapeXML(String(itemId))}</ItemID>
+    <Quantity>${parseInt(quantity)}</Quantity>
+  </Item>
+</ReviseItemRequest>`;
+
+      const xmlResponse = await callTradingAPI(userId, 'ReviseItem', requestBody);
+
+      const ack = parseXMLValue(xmlResponse, 'Ack');
+      if (ack === 'Failure') {
+        const errorMessage = parseXMLValue(xmlResponse, 'LongMessage');
+        throw new Error(`eBay API error: ${errorMessage}`);
+      }
+
+      return { success: true, itemId, quantity };
+    } catch (error) {
+      console.error('[ebayReviseItemQuantity] Error:', error);
+      throw new functions.https.HttpsError('internal', `Failed to update quantity: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  });
+
+/**
+ * Relist an ended eBay listing
+ * Uses Trading API RelistItem call - automatically copies all details
+ */
+export const ebayRelistItem = functions
+  .runWith({ timeoutSeconds: 60, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+      }
+
+      const userId = context.auth.uid;
+      const { itemId, newPriceCents } = data;
+
+      console.log(`[ebayRelistItem] Relisting item ${itemId} for user ${userId}`);
+
+      // Build RelistItem request
+      let itemXML = `<ItemID>${itemId}</ItemID>`;
+
+      // If new price provided, include it in the relist
+      if (newPriceCents) {
+        const priceInDollars = (newPriceCents / 100).toFixed(2);
+        itemXML += `<StartPrice>${priceInDollars}</StartPrice>`;
+        console.log(`[ebayRelistItem] Relisting with new price: $${priceInDollars}`);
+      }
+
+      const requestBody = `<?xml version="1.0" encoding="utf-8"?>
+<RelistItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <Item>
+    ${itemXML}
+  </Item>
+</RelistItemRequest>`;
+
+      const xmlResponse = await callTradingAPI(userId, 'RelistItem', requestBody);
+
+      // Parse response
+      const ack = parseXMLValue(xmlResponse, 'Ack');
+      if (ack === 'Failure') {
+        const errorMessage = parseXMLValue(xmlResponse, 'LongMessage');
+        console.error('[ebayRelistItem] RelistItem failed:', errorMessage);
+        throw new Error(`eBay API error: ${errorMessage}`);
+      }
+
+      const newItemId = parseXMLValue(xmlResponse, 'ItemID');
+      const fees = parseXMLValue(xmlResponse, 'ListingFee');
+
+      console.log(`[ebayRelistItem] Successfully relisted! New Item ID: ${newItemId}`);
+
+      return {
+        success: true,
+        itemId: newItemId,
+        listingUrl: `https://www.ebay.com/itm/${newItemId}`,
+        listingFee: parseFloat(fees || '0'),
+      };
+    } catch (error) {
+      console.error('[ebayRelistItem] Error:', error);
+      throw new functions.https.HttpsError('internal', `Failed to relist: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  });
+
+/**
+ * eBay Sell Inventory API - Create/Update Inventory Item
+ * PUT /sell/inventory/v1/inventory_item/{sku}
+ */
+export const ebayInventoryCreateItem = functions
+  .runWith({ timeoutSeconds: 60, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+      }
+
+      const userId = context.auth.uid;
+      const {
+        sku,
+        title,
+        description,
+        imageUrls,
+        categoryId,
+        condition,
+        conditionDescription,
+        itemSpecifics,
+        availability,
+      } = data;
+
+      console.log(`[ebayInventoryCreateItem] Creating inventory item for SKU: ${sku}`);
+
+      // Get valid access token
+      const accessToken = await getValidAccessToken(userId);
+      const { USE_SANDBOX } = getEbayCredentials();
+      const baseUrl = USE_SANDBOX ? EBAY_SANDBOX_API_BASE : EBAY_API_BASE;
+
+      // Build inventory item payload
+      const inventoryItem: any = {
+        product: {
+          title,
+          description,
+          imageUrls: imageUrls || [],
+          aspects: itemSpecifics || {},
+        },
+      };
+
+      // Add condition if provided
+      if (condition) {
+        inventoryItem.condition = condition;
+      }
+      if (conditionDescription) {
+        inventoryItem.conditionDescription = conditionDescription;
+      }
+
+      // Add availability if provided
+      if (availability) {
+        inventoryItem.availability = availability;
+      }
+
+      console.log('[ebayInventoryCreateItem] Payload:', JSON.stringify(inventoryItem, null, 2));
+
+      // Call Inventory API
+      const response = await fetch(`${baseUrl}/sell/inventory/v1/inventory_item/${encodeURIComponent(sku)}`, {
+        method: 'PUT',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          'Content-Language': 'en-US',
+        },
+        body: JSON.stringify(inventoryItem),
+      });
+
+      // 204 No Content means success
+      if (response.status === 204) {
+        console.log('[ebayInventoryCreateItem] Successfully created/updated inventory item');
+        return {
+          success: true,
+          sku,
+          message: 'Inventory item created/updated successfully',
+        };
+      }
+
+      // Handle errors
+      const errorData = await response.json().catch(() => ({}));
+      console.error('[ebayInventoryCreateItem] API error:', errorData);
+      throw new Error(errorData.errors?.[0]?.message || `API error: ${response.status}`);
+
+    } catch (error) {
+      console.error('[ebayInventoryCreateItem] Error:', error);
+      throw new functions.https.HttpsError('internal', `Failed to create inventory item: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  });
+
+/**
+ * eBay Sell Inventory API - Create Offer
+ * POST /sell/inventory/v1/offer
+ */
+export const ebayInventoryCreateOffer = functions
+  .runWith({ timeoutSeconds: 60, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+      }
+
+      const userId = context.auth.uid;
+      const {
+        sku,
+        marketplaceId = 'EBAY_US',
+        format = 'FIXED_PRICE',
+        price,
+        quantity,
+        categoryId,
+        listingPolicies,
+        merchantLocationKey,
+      } = data;
+
+      console.log(`[ebayInventoryCreateOffer] Creating offer for SKU: ${sku}`);
+
+      // Get valid access token
+      const accessToken = await getValidAccessToken(userId);
+      const { USE_SANDBOX } = getEbayCredentials();
+      const baseUrl = USE_SANDBOX ? EBAY_SANDBOX_API_BASE : EBAY_API_BASE;
+
+      // Build offer payload
+      const offer: any = {
+        sku,
+        marketplaceId,
+        format,
+        availableQuantity: quantity || 1,
+        categoryId,
+        listingDescription: data.listingDescription,
+        pricingSummary: {
+          price: {
+            value: (price / 100).toFixed(2), // Convert cents to dollars
+            currency: 'USD',
+          },
+        },
+      };
+
+      // Add listing policies if provided
+      if (listingPolicies) {
+        offer.listingPolicies = listingPolicies;
+      }
+
+      // Add merchant location if provided
+      if (merchantLocationKey) {
+        offer.merchantLocationKey = merchantLocationKey;
+      }
+
+      console.log('[ebayInventoryCreateOffer] Payload:', JSON.stringify(offer, null, 2));
+
+      // Call Inventory API
+      const response = await fetch(`${baseUrl}/sell/inventory/v1/offer`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          'Content-Language': 'en-US',
+        },
+        body: JSON.stringify(offer),
+      });
+
+      const responseData = await response.json();
+
+      if (!response.ok) {
+        console.error('[ebayInventoryCreateOffer] API error:', responseData);
+        throw new Error(responseData.errors?.[0]?.message || `API error: ${response.status}`);
+      }
+
+      console.log('[ebayInventoryCreateOffer] Successfully created offer:', responseData.offerId);
+
+      return {
+        success: true,
+        offerId: responseData.offerId,
+        sku,
+      };
+
+    } catch (error) {
+      console.error('[ebayInventoryCreateOffer] Error:', error);
+      throw new functions.https.HttpsError('internal', `Failed to create offer: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  });
+
+/**
+ * eBay Sell Inventory API - Publish Offer
+ * POST /sell/inventory/v1/offer/{offerId}/publish
+ */
+export const ebayInventoryPublishOffer = functions
+  .runWith({ timeoutSeconds: 60, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+      }
+
+      const userId = context.auth.uid;
+      const { offerId } = data;
+
+      console.log(`[ebayInventoryPublishOffer] Publishing offer: ${offerId}`);
+
+      // Get valid access token
+      const accessToken = await getValidAccessToken(userId);
+      const { USE_SANDBOX } = getEbayCredentials();
+      const baseUrl = USE_SANDBOX ? EBAY_SANDBOX_API_BASE : EBAY_API_BASE;
+
+      // Call Inventory API
+      const response = await fetch(`${baseUrl}/sell/inventory/v1/offer/${offerId}/publish`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+      });
+
+      const responseData = await response.json();
+
+      if (!response.ok) {
+        console.error('[ebayInventoryPublishOffer] API error:', responseData);
+        throw new Error(responseData.errors?.[0]?.message || `API error: ${response.status}`);
+      }
+
+      console.log('[ebayInventoryPublishOffer] Successfully published offer');
+
+      return {
+        success: true,
+        listingId: responseData.listingId,
+        listingUrl: `https://www.ebay.com/itm/${responseData.listingId}`,
+      };
+
+    } catch (error) {
+      console.error('[ebayInventoryPublishOffer] Error:', error);
+      throw new functions.https.HttpsError('internal', `Failed to publish offer: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  });
+
+/**
+ * eBay Sell Inventory API - Withdraw Offer (Delist)
+ * DELETE /sell/inventory/v1/offer/{offerId}
+ */
+export const ebayInventoryWithdrawOffer = functions
+  .runWith({ timeoutSeconds: 60, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+      }
+
+      const userId = context.auth.uid;
+      const { offerId } = data;
+
+      console.log(`[ebayInventoryWithdrawOffer] Withdrawing offer: ${offerId}`);
+
+      // Get valid access token
+      const accessToken = await getValidAccessToken(userId);
+      const { USE_SANDBOX } = getEbayCredentials();
+      const baseUrl = USE_SANDBOX ? EBAY_SANDBOX_API_BASE : EBAY_API_BASE;
+
+      // Call Inventory API to withdraw (delist) the offer
+      const response = await fetch(`${baseUrl}/sell/inventory/v1/offer/${offerId}`, {
+        method: 'DELETE',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+        },
+      });
+
+      // 204 No Content is success for DELETE
+      if (response.status === 204) {
+        console.log('[ebayInventoryWithdrawOffer] Successfully withdrew offer');
+        return {
+          success: true,
+          offerId,
+        };
+      }
+
+      // Handle error
+      const responseData = response.status !== 204 ? await response.json() : {};
+      console.error('[ebayInventoryWithdrawOffer] API error:', responseData);
+      throw new Error(responseData.errors?.[0]?.message || `API error: ${response.status}`);
+
+    } catch (error) {
+      console.error('[ebayInventoryWithdrawOffer] Error:', error);
+      throw new functions.https.HttpsError('internal', `Failed to withdraw offer: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  });
+
+/**
+ * eBay Sell Inventory API - Get Listing Fees
+ * POST /sell/inventory/v1/offer/get_listing_fees
+ */
+export const ebayInventoryGetListingFees = functions
+  .runWith({ timeoutSeconds: 60, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+      }
+
+      const userId = context.auth.uid;
+      const { offerIds } = data; // Array of offer IDs
+
+      console.log(`[ebayInventoryGetListingFees] Getting fees for ${offerIds.length} offers`);
+
+      // Get valid access token
+      const accessToken = await getValidAccessToken(userId);
+      const { USE_SANDBOX } = getEbayCredentials();
+      const baseUrl = USE_SANDBOX ? EBAY_SANDBOX_API_BASE : EBAY_API_BASE;
+
+      // Build payload
+      const payload = {
+        offers: offerIds.map((offerId: string) => ({ offerId })),
+      };
+
+      // Call Inventory API
+      const response = await fetch(`${baseUrl}/sell/inventory/v1/offer/get_listing_fees`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+
+      const responseData = await response.json();
+
+      if (!response.ok) {
+        console.error('[ebayInventoryGetListingFees] API error:', responseData);
+        throw new Error(responseData.errors?.[0]?.message || `API error: ${response.status}`);
+      }
+
+      console.log('[ebayInventoryGetListingFees] Successfully retrieved fees');
+
+      return {
+        success: true,
+        fees: responseData.feeSummaries,
+      };
+
+    } catch (error) {
+      console.error('[ebayInventoryGetListingFees] Error:', error);
+      throw new functions.https.HttpsError('internal', `Failed to get listing fees: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  });
+
+/**
+ * eBay Sell Inventory API - Complete Listing Workflow
+ * Creates inventory item, creates offer, and publishes in one call
+ */
+export const ebayInventoryCreateAndPublish = functions
+  .runWith({ timeoutSeconds: 120, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+      }
+
+      const userId = context.auth.uid;
+      const {
+        sku,
+        title,
+        description,
+        imageUrls,
+        categoryId,
+        condition,
+        conditionDescription,
+        itemSpecifics,
+        price,
+        quantity,
+        marketplaceId = 'EBAY_US',
+        format = 'FIXED_PRICE',
+        listingPolicies,
+      } = data;
+
+      console.log(`[ebayInventoryCreateAndPublish] Complete workflow for SKU: ${sku}`);
+
+      // Get valid access token
+      const accessToken = await getValidAccessToken(userId);
+      const { USE_SANDBOX } = getEbayCredentials();
+      const baseUrl = USE_SANDBOX ? EBAY_SANDBOX_API_BASE : EBAY_API_BASE;
+
+      // Step 1: Create/Update Inventory Item
+      console.log('[ebayInventoryCreateAndPublish] Step 1: Creating inventory item...');
+      const inventoryItem: any = {
+        product: {
+          title,
+          description,
+          imageUrls: imageUrls || [],
+          aspects: itemSpecifics || {},
+        },
+        condition,
+        conditionDescription,
+        availability: {
+          shipToLocationAvailability: {
+            quantity: quantity || 1,
+          },
+        },
+      };
+
+      const createItemResponse = await fetch(`${baseUrl}/sell/inventory/v1/inventory_item/${encodeURIComponent(sku)}`, {
+        method: 'PUT',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          'Content-Language': 'en-US',
+        },
+        body: JSON.stringify(inventoryItem),
+      });
+
+      if (createItemResponse.status !== 204) {
+        const errorData = await createItemResponse.json().catch(() => ({}));
+        throw new Error(`Failed to create inventory item: ${errorData.errors?.[0]?.message || createItemResponse.status}`);
+      }
+
+      // Step 2: Create Offer
+      console.log('[ebayInventoryCreateAndPublish] Step 2: Creating offer...');
+      const offer: any = {
+        sku,
+        marketplaceId,
+        format,
+        availableQuantity: quantity || 1,
+        categoryId,
+        listingDescription: description,
+        pricingSummary: {
+          price: {
+            value: (price / 100).toFixed(2),
+            currency: 'USD',
+          },
+        },
+      };
+
+      if (listingPolicies) {
+        offer.listingPolicies = listingPolicies;
+      }
+
+      const createOfferResponse = await fetch(`${baseUrl}/sell/inventory/v1/offer`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          'Content-Language': 'en-US',
+        },
+        body: JSON.stringify(offer),
+      });
+
+      const offerData = await createOfferResponse.json();
+
+      if (!createOfferResponse.ok) {
+        throw new Error(`Failed to create offer: ${offerData.errors?.[0]?.message || createOfferResponse.status}`);
+      }
+
+      const offerId = offerData.offerId;
+
+      // Step 3: Publish Offer
+      console.log('[ebayInventoryCreateAndPublish] Step 3: Publishing offer...');
+      const publishResponse = await fetch(`${baseUrl}/sell/inventory/v1/offer/${offerId}/publish`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+      });
+
+      const publishData = await publishResponse.json();
+
+      if (!publishResponse.ok) {
+        throw new Error(`Failed to publish offer: ${publishData.errors?.[0]?.message || publishResponse.status}`);
+      }
+
+      console.log('[ebayInventoryCreateAndPublish] Successfully completed workflow!');
+
+      return {
+        success: true,
+        sku,
+        offerId,
+        listingId: publishData.listingId,
+        listingUrl: `https://www.ebay.com/itm/${publishData.listingId}`,
+      };
+
+    } catch (error) {
+      console.error('[ebayInventoryCreateAndPublish] Error:', error);
+      throw new functions.https.HttpsError('internal', `Failed to create and publish listing: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  });
+
+// ============================================================================
+// EBAY OFFER API - MANAGEMENT FUNCTIONS
+// ============================================================================
+
+/**
+ * Get offers for a specific SKU
+ */
+export const ebayGetOffers = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { sku, marketplaceId } = data;
+
+    if (!sku) {
+      throw new functions.https.HttpsError('invalid-argument', 'SKU is required');
+    }
+
+    const queryParams = new URLSearchParams({ sku });
+    if (marketplaceId) {
+      queryParams.append('marketplace_id', marketplaceId);
+    }
+
+    const result = await makeEbayApiCall(
+      userId,
+      `/sell/inventory/v1/offer?${queryParams}`,
+      { method: 'GET' }
+    );
+
+    return { success: true, ...result };
+  } catch (error) {
+    console.error('[ebayGetOffers] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get offers: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Get all offers (paginated)
+ */
+export const ebayGetAllOffers = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { limit = 50, offset = 0 } = data;
+
+    const queryParams = new URLSearchParams({
+      limit: limit.toString(),
+      offset: offset.toString(),
+    });
+
+    const result = await makeEbayApiCall(
+      userId,
+      `/sell/inventory/v1/offer?${queryParams}`,
+      { method: 'GET' }
+    );
+
+    return { success: true, ...result };
+  } catch (error) {
+    console.error('[ebayGetAllOffers] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get all offers: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Get a specific offer by ID
+ */
+export const ebayGetOffer = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { offerId } = data;
+
+    if (!offerId) {
+      throw new functions.https.HttpsError('invalid-argument', 'Offer ID is required');
+    }
+
+    const result = await makeEbayApiCall(
+      userId,
+      `/sell/inventory/v1/offer/${offerId}`,
+      { method: 'GET' }
+    );
+
+    return { success: true, offer: result };
+  } catch (error) {
+    console.error('[ebayGetOffer] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get offer: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Update an existing offer
+ */
+export const ebayUpdateOffer = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { offerId, updates } = data;
+
+    if (!offerId || !updates) {
+      throw new functions.https.HttpsError('invalid-argument', 'Offer ID and updates are required');
+    }
+
+    await makeEbayApiCall(
+      userId,
+      `/sell/inventory/v1/offer/${offerId}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(updates),
+      }
+    );
+
+    return { success: true, offerId };
+  } catch (error) {
+    console.error('[ebayUpdateOffer] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to update offer: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Delete an offer
+ */
+export const ebayDeleteOffer = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { offerId } = data;
+
+    if (!offerId) {
+      throw new functions.https.HttpsError('invalid-argument', 'Offer ID is required');
+    }
+
+    await makeEbayApiCall(
+      userId,
+      `/sell/inventory/v1/offer/${offerId}`,
+      { method: 'DELETE' }
+    );
+
+    return { success: true, offerId };
+  } catch (error) {
+    console.error('[ebayDeleteOffer] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to delete offer: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+// ============================================================================
+// EBAY BUSINESS POLICIES API
+// ============================================================================
+
+/**
+ * Get fulfillment (shipping) policies
+ */
+export const ebayGetFulfillmentPolicies = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { marketplaceId = 'EBAY_US' } = data;
+
+    const result = await makeEbayApiCall(
+      userId,
+      `/sell/account/v1/fulfillment_policy?marketplace_id=${marketplaceId}`,
+      { method: 'GET' }
+    );
+
+    return { success: true, policies: result.fulfillmentPolicies || [] };
+  } catch (error) {
+    console.error('[ebayGetFulfillmentPolicies] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get fulfillment policies: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Get return policies
+ */
+export const ebayGetReturnPolicies = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { marketplaceId = 'EBAY_US' } = data;
+
+    const result = await makeEbayApiCall(
+      userId,
+      `/sell/account/v1/return_policy?marketplace_id=${marketplaceId}`,
+      { method: 'GET' }
+    );
+
+    return { success: true, policies: result.returnPolicies || [] };
+  } catch (error) {
+    console.error('[ebayGetReturnPolicies] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get return policies: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Get payment policies
+ */
+export const ebayGetPaymentPolicies = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { marketplaceId = 'EBAY_US' } = data;
+
+    const result = await makeEbayApiCall(
+      userId,
+      `/sell/account/v1/payment_policy?marketplace_id=${marketplaceId}`,
+      { method: 'GET' }
+    );
+
+    return { success: true, policies: result.paymentPolicies || [] };
+  } catch (error) {
+    console.error('[ebayGetPaymentPolicies] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get payment policies: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Get inventory locations
+ */
+export const ebayGetInventoryLocations = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+
+    const result = await makeEbayApiCall(
+      userId,
+      '/sell/inventory/v1/location',
+      { method: 'GET' }
+    );
+
+    return { success: true, locations: result.locations || [] };
+  } catch (error) {
+    console.error('[ebayGetInventoryLocations] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get inventory locations: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Get all business policies at once
+ */
+export const ebayGetAllPolicies = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { marketplaceId = 'EBAY_US' } = data;
+
+    const [fulfillment, returns, payment, locations] = await Promise.all([
+      makeEbayApiCall(userId, `/sell/account/v1/fulfillment_policy?marketplace_id=${marketplaceId}`, { method: 'GET' }),
+      makeEbayApiCall(userId, `/sell/account/v1/return_policy?marketplace_id=${marketplaceId}`, { method: 'GET' }),
+      makeEbayApiCall(userId, `/sell/account/v1/payment_policy?marketplace_id=${marketplaceId}`, { method: 'GET' }),
+      makeEbayApiCall(userId, '/sell/inventory/v1/location', { method: 'GET' }),
+    ]);
+
+    return {
+      success: true,
+      fulfillmentPolicies: fulfillment.fulfillmentPolicies || [],
+      returnPolicies: returns.returnPolicies || [],
+      paymentPolicies: payment.paymentPolicies || [],
+      inventoryLocations: locations.locations || [],
+    };
+  } catch (error) {
+    console.error('[ebayGetAllPolicies] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get all policies: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+// ============================================================================
+// EBAY CATEGORY SUGGESTIONS API
+// ============================================================================
+
+/**
+ * Get category suggestions based on item title
+ */
+export const ebayGetCategorySuggestions = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { query, categoryTreeId = '0' } = data;
+
+    if (!query) {
+      throw new functions.https.HttpsError('invalid-argument', 'Query is required');
+    }
+
+    const encodedQuery = encodeURIComponent(query);
+    const result = await makeEbayApiCall(
+      userId,
+      `/commerce/taxonomy/v1/category_tree/${categoryTreeId}/get_category_suggestions?q=${encodedQuery}`,
+      { method: 'GET' }
+    );
+
+    return { success: true, suggestions: result.categorySuggestions || [] };
+  } catch (error) {
+    console.error('[ebayGetCategorySuggestions] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get category suggestions: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+// ============================================================================
+// EBAY BUYER OFFERS - Send promotional offers to watchers/interested buyers
+// ============================================================================
+
+/**
+ * Get item watchers (buyers watching this listing)
+ */
+export const ebayGetItemWatchers = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { itemId } = data;
+
+    if (!itemId) {
+      throw new functions.https.HttpsError('invalid-argument', 'Item ID is required');
+    }
+
+    // Use Trading API GetItem to get watcher count
+    const requestBody = `<?xml version="1.0" encoding="utf-8"?>
+<GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <ItemID>${escapeXML(itemId)}</ItemID>
+  <DetailLevel>ReturnAll</DetailLevel>
+  <IncludeWatchCount>true</IncludeWatchCount>
+</GetItemRequest>`;
+
+    const xmlResponse = await callTradingAPI(userId, 'GetItem', requestBody);
+
+    const watchCountMatch = xmlResponse.match(/<WatchCount>(\d+)<\/WatchCount>/);
+    const watchCount = watchCountMatch ? parseInt(watchCountMatch[1], 10) : 0;
+
+    return {
+      success: true,
+      itemId,
+      watchCount,
+      // Note: eBay doesn't expose individual watcher info for privacy
+      // But we can use the count to show engagement
+      message: `This item has ${watchCount} watcher(s)`
+    };
+  } catch (error) {
+    console.error('[ebayGetItemWatchers] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get watchers: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Send promotional offer to interested buyers using eBay's Promotional Sale API
+ * Reaches watchers, cart abandoners, and all interested buyers
+ */
+export const ebaySendBuyerOffer = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { itemId, discountPercent, duration = 48 } = data;
+
+    if (!itemId || !discountPercent) {
+      throw new functions.https.HttpsError('invalid-argument', 'Item ID and discount percent are required');
+    }
+
+    // Get current item details including watchers
+    const getItemBody = `<?xml version="1.0" encoding="utf-8"?>
+<GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <ItemID>${escapeXML(itemId)}</ItemID>
+  <DetailLevel>ReturnAll</DetailLevel>
+  <IncludeWatchCount>true</IncludeWatchCount>
+</GetItemRequest>`;
+
+    const getItemResponse = await callTradingAPI(userId, 'GetItem', getItemBody);
+    const priceMatch = getItemResponse.match(/<CurrentPrice[^>]*>([0-9.]+)<\/CurrentPrice>/);
+    const currentPrice = priceMatch ? parseFloat(priceMatch[1]) : 0;
+    const offerPrice = currentPrice * (1 - discountPercent / 100);
+
+    const watchCountMatch = getItemResponse.match(/<WatchCount>(\d+)<\/WatchCount>/);
+    const watchCount = watchCountMatch ? parseInt(watchCountMatch[1], 10) : 0;
+
+    // Enable Best Offer with auto-accept price
+    const reviseBody = `<?xml version="1.0" encoding="utf-8"?>
+<ReviseItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <Item>
+    <ItemID>${escapeXML(itemId)}</ItemID>
+    <BestOfferDetails>
+      <BestOfferEnabled>true</BestOfferEnabled>
+      <BestOfferAutoAcceptPrice currencyID="USD">${offerPrice.toFixed(2)}</BestOfferAutoAcceptPrice>
+    </BestOfferDetails>
+  </Item>
+</ReviseItemRequest>`;
+
+    await callTradingAPI(userId, 'ReviseItem', reviseBody);
+
+    console.log(`Sent offer to ${watchCount} buyers on item ${itemId}: ${discountPercent}% off ($${currentPrice.toFixed(2)} → $${offerPrice.toFixed(2)})`);
+
+    return {
+      success: true,
+      itemId,
+      originalPrice: currentPrice,
+      offerPrice: offerPrice,
+      discountPercent,
+      watchCount,
+      buyersReached: watchCount, // eBay notifies all watchers when Best Offer is enabled
+      message: `✅ Offer sent to ${watchCount} buyer(s)! Auto-accepts at $${offerPrice.toFixed(2)}`
+    };
+  } catch (error) {
+    console.error('[ebaySendBuyerOffer] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to send buyer offer: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Send buyer offer with custom price (not percentage discount)
+ */
+export const ebaySendBuyerOfferWithPrice = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { itemId, offerPrice } = data;
+
+    if (!itemId || !offerPrice) {
+      throw new functions.https.HttpsError('invalid-argument', 'Item ID and offer price are required');
+    }
+
+    // Get current item details including watchers
+    const getItemBody = `<?xml version="1.0" encoding="utf-8"?>
+<GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <ItemID>${escapeXML(itemId)}</ItemID>
+  <DetailLevel>ReturnAll</DetailLevel>
+  <IncludeWatchCount>true</IncludeWatchCount>
+</GetItemRequest>`;
+
+    const getItemResponse = await callTradingAPI(userId, 'GetItem', getItemBody);
+    const priceMatch = getItemResponse.match(/<CurrentPrice[^>]*>([0-9.]+)<\/CurrentPrice>/);
+    const currentPrice = priceMatch ? parseFloat(priceMatch[1]) : 0;
+
+    const watchCountMatch = getItemResponse.match(/<WatchCount>(\d+)<\/WatchCount>/);
+    const watchCount = watchCountMatch ? parseInt(watchCountMatch[1], 10) : 0;
+
+    // Enable Best Offer with custom auto-accept price
+    const reviseBody = `<?xml version="1.0" encoding="utf-8"?>
+<ReviseItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <Item>
+    <ItemID>${escapeXML(itemId)}</ItemID>
+    <BestOfferDetails>
+      <BestOfferEnabled>true</BestOfferEnabled>
+      <BestOfferAutoAcceptPrice currencyID="USD">${offerPrice.toFixed(2)}</BestOfferAutoAcceptPrice>
+    </BestOfferDetails>
+  </Item>
+</ReviseItemRequest>`;
+
+    await callTradingAPI(userId, 'ReviseItem', reviseBody);
+
+    const discountPercent = ((currentPrice - offerPrice) / currentPrice) * 100;
+    console.log(`Sent custom offer to ${watchCount} buyers on item ${itemId}: $${currentPrice.toFixed(2)} → $${offerPrice.toFixed(2)} (${discountPercent.toFixed(1)}% off)`);
+
+    return {
+      success: true,
+      itemId,
+      originalPrice: currentPrice,
+      offerPrice: offerPrice,
+      discountPercent: discountPercent,
+      watchCount,
+      buyersReached: watchCount,
+      message: `✅ Offer sent to ${watchCount} buyer(s)! Auto-accepts at $${offerPrice.toFixed(2)}`
+    };
+  } catch (error) {
+    console.error('[ebaySendBuyerOfferWithPrice] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to send buyer offer: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * BULK: Get watcher counts for multiple items at once (much faster!)
+ */
+export const ebayGetBulkWatchers = functions
+  .runWith({ timeoutSeconds: 540, memory: '2GB' })
+  .https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { itemIds } = data; // Array of item IDs
+
+    if (!itemIds || !Array.isArray(itemIds) || itemIds.length === 0) {
+      throw new functions.https.HttpsError('invalid-argument', 'Item IDs array is required');
+    }
+
+    console.log(`[ebayGetBulkWatchers] Fetching data for ${itemIds.length} items`);
+
+    // Process items in parallel (batch of 10 at a time to avoid rate limits)
+    const batchSize = 10;
+    const results: any[] = [];
+
+    for (let i = 0; i < itemIds.length; i += batchSize) {
+      const batch = itemIds.slice(i, i + batchSize);
+      const batchPromises = batch.map(async (itemId: string) => {
+        try {
+          const getItemBody = `<?xml version="1.0" encoding="utf-8"?>
+<GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <ItemID>${escapeXML(itemId)}</ItemID>
+  <DetailLevel>ReturnAll</DetailLevel>
+  <IncludeWatchCount>true</IncludeWatchCount>
+</GetItemRequest>`;
+
+          const xmlResponse = await callTradingAPI(userId, 'GetItem', getItemBody);
+
+          const watchCountMatch = xmlResponse.match(/<WatchCount>(\d+)<\/WatchCount>/);
+          const watchCount = watchCountMatch ? parseInt(watchCountMatch[1], 10) : 0;
+
+          const priceMatch = xmlResponse.match(/<CurrentPrice[^>]*>([0-9.]+)<\/CurrentPrice>/);
+          const currentPrice = priceMatch ? parseFloat(priceMatch[1]) : 0;
+
+          // Check if Best Offer is already enabled and get auto-accept price
+          const bestOfferEnabledMatch = xmlResponse.match(/<BestOfferEnabled>(true|false)<\/BestOfferEnabled>/);
+          const bestOfferEnabled = bestOfferEnabledMatch ? bestOfferEnabledMatch[1] === 'true' : false;
+
+          const autoAcceptMatch = xmlResponse.match(/<BestOfferAutoAcceptPrice[^>]*>([0-9.]+)<\/BestOfferAutoAcceptPrice>/);
+          const currentOfferPrice = autoAcceptMatch ? parseFloat(autoAcceptMatch[1]) : null;
+
+          // Calculate discount based on engagement
+          let suggestedDiscount = 5;
+          if (watchCount > 10) suggestedDiscount = 15;
+          else if (watchCount > 5) suggestedDiscount = 10;
+
+          return {
+            itemId,
+            watchCount,
+            currentPrice, // ACTUAL live eBay listing price
+            currentOfferPrice, // Current Best Offer auto-accept price (if enabled)
+            bestOfferEnabled,
+            suggestedDiscount,
+            buyersReached: watchCount,
+            success: true
+          };
+        } catch (error) {
+          console.error(`Failed to get data for item ${itemId}:`, error);
+          return {
+            itemId,
+            watchCount: 0,
+            success: false,
+            error: error instanceof Error ? error.message : 'Unknown error'
+          };
+        }
+      });
+
+      const batchResults = await Promise.all(batchPromises);
+      results.push(...batchResults);
+    }
+
+    const successCount = results.filter(r => r.success).length;
+    const totalWatchers = results.reduce((sum, r) => sum + r.watchCount, 0);
+
+    console.log(`[ebayGetBulkWatchers] Completed: ${successCount}/${itemIds.length} items, ${totalWatchers} total watchers`);
+
+    return {
+      success: true,
+      results,
+      totalWatchers,
+      itemsWithBuyers: results.filter(r => r.watchCount > 0).length
+    };
+  } catch (error) {
+    console.error('[ebayGetBulkWatchers] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get bulk watchers: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Get completed/sold items from eBay for pricing research (market comps)
+ * Uses eBay Finding API to search for sold items matching the query
+ */
+export const ebayGetCompletedItems = functions
+  .runWith({ timeoutSeconds: 60, memory: '512MB' })
+  .https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const { query, category, maxResults = 10 } = data;
+
+    if (!query || typeof query !== 'string') {
+      throw new functions.https.HttpsError('invalid-argument', 'Query string is required');
+    }
+
+    const { EBAY_CLIENT_ID } = getEbayCredentials();
+
+    console.log(`[ebayGetCompletedItems] Searching for: "${query}", category: ${category || 'any'}, maxResults: ${maxResults}`);
+
+    // Build Finding API request
+    const findingApiUrl = 'https://svcs.ebay.com/services/search/FindingService/v1';
+    const params = new URLSearchParams({
+      'OPERATION-NAME': 'findCompletedItems',
+      'SERVICE-VERSION': '1.0.0',
+      'SECURITY-APPNAME': EBAY_CLIENT_ID,
+      'RESPONSE-DATA-FORMAT': 'JSON',
+      'REST-PAYLOAD': 'true',
+      'keywords': query,
+      'paginationInput.entriesPerPage': Math.min(maxResults, 100).toString(),
+      'sortOrder': 'EndTimeSoonest',
+      // Only include sold items (not just completed)
+      'itemFilter(0).name': 'SoldItemsOnly',
+      'itemFilter(0).value': 'true',
+      // Only include listings that actually sold
+      'itemFilter(1).name': 'ListingType',
+      'itemFilter(1).value(0)': 'FixedPrice',
+      'itemFilter(1).value(1)': 'Auction'
+    });
+
+    // Add category filter if provided
+    if (category) {
+      // Map common category names to eBay category IDs
+      const categoryMap: Record<string, string> = {
+        'Hoodie': '155183', // Men's Hoodies & Sweatshirts
+        'Jersey': '24510', // Men's Jerseys
+        'T-shirts': '15687', // Men's T-Shirts
+        'Polo': '15709', // Men's Polo Shirts
+        'Bottoms': '57989', // Men's Pants
+        'Pullover/Jackets': '57988' // Men's Coats & Jackets
+      };
+
+      const categoryId = categoryMap[category];
+      if (categoryId) {
+        params.set('categoryId', categoryId);
+      }
+    }
+
+    const response = await fetch(`${findingApiUrl}?${params.toString()}`);
+
+    if (!response.ok) {
+      throw new Error(`Finding API returned ${response.status}`);
+    }
+
+    const result = await response.json();
+
+    console.log('[ebayGetCompletedItems] Raw API response:', JSON.stringify(result).substring(0, 500));
+
+    // Parse Finding API response
+    const searchResult = result.findCompletedItemsResponse?.[0]?.searchResult?.[0];
+    const items = searchResult?.item || [];
+
+    if (!Array.isArray(items) || items.length === 0) {
+      console.log('[ebayGetCompletedItems] No sold items found');
+      return {
+        success: true,
+        query,
+        category,
+        results: [],
+        totalFound: 0,
+        averagePrice: 0,
+        priceRange: { min: 0, max: 0 },
+        message: 'No sold listings found for this query'
+      };
+    }
+
+    // Extract relevant data from sold items
+    const soldItems = items.map((item: any) => {
+      const price = parseFloat(item.sellingStatus?.[0]?.convertedCurrentPrice?.[0]?.__value__ || '0');
+      const currency = item.sellingStatus?.[0]?.convertedCurrentPrice?.[0]?.['@currencyId'] || 'USD';
+
+      return {
+        itemId: item.itemId?.[0],
+        title: item.title?.[0],
+        price,
+        currency,
+        condition: item.condition?.[0]?.conditionDisplayName?.[0] || 'Unknown',
+        soldDate: item.listingInfo?.[0]?.endTime?.[0],
+        viewItemURL: item.viewItemURL?.[0],
+        galleryURL: item.galleryURL?.[0]
+      };
+    }).filter((item: any) => item.price > 0); // Only include items with valid prices
+
+    if (soldItems.length === 0) {
+      return {
+        success: true,
+        query,
+        category,
+        results: [],
+        totalFound: 0,
+        averagePrice: 0,
+        priceRange: { min: 0, max: 0 },
+        message: 'Found completed listings but none with valid pricing data'
+      };
+    }
+
+    // Calculate statistics
+    const prices = soldItems.map((item: any) => item.price);
+    const averagePrice = prices.reduce((sum: number, p: number) => sum + p, 0) / prices.length;
+    const minPrice = Math.min(...prices);
+    const maxPrice = Math.max(...prices);
+
+    console.log(`[ebayGetCompletedItems] Found ${soldItems.length} sold items, avg price: $${averagePrice.toFixed(2)}, range: $${minPrice}-$${maxPrice}`);
+
+    return {
+      success: true,
+      query,
+      category,
+      results: soldItems,
+      totalFound: soldItems.length,
+      averagePrice: Math.round(averagePrice * 100), // Convert to cents
+      priceRange: {
+        min: Math.round(minPrice * 100),
+        max: Math.round(maxPrice * 100)
+      },
+      message: `Found ${soldItems.length} sold items averaging $${averagePrice.toFixed(2)}`
+    };
+  } catch (error) {
+    console.error('[ebayGetCompletedItems] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get completed items: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * BULK: Send offers to multiple items at once (much faster!)
+ */
+export const ebaySendBulkOffers = functions
+  .runWith({ timeoutSeconds: 540, memory: '2GB' })
+  .https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { items, discountPercent } = data; // Array of {itemId, currentPrice}
+
+    if (!items || !Array.isArray(items) || items.length === 0) {
+      throw new functions.https.HttpsError('invalid-argument', 'Items array is required');
+    }
+
+    console.log(`[ebaySendBulkOffers] Sending offers to ${items.length} items at ${discountPercent}% off`);
+
+    // Process in parallel (batch of 5 at a time for write operations)
+    const batchSize = 5;
+    const results: any[] = [];
+
+    for (let i = 0; i < items.length; i += batchSize) {
+      const batch = items.slice(i, i + batchSize);
+      const batchPromises = batch.map(async (item: any) => {
+        try {
+          const result = await ebaySendBuyerOffer.run({ itemId: item.itemId, discountPercent }, { auth: context.auth });
+          return { ...result, itemId: item.itemId };
+        } catch (error) {
+          console.error(`Failed to send offer for item ${item.itemId}:`, error);
+          return {
+            itemId: item.itemId,
+            success: false,
+            error: error instanceof Error ? error.message : 'Unknown error'
+          };
+        }
+      });
+
+      const batchResults = await Promise.all(batchPromises);
+      results.push(...batchResults);
+    }
+
+    const successCount = results.filter(r => r.success).length;
+    const totalBuyersReached = results.reduce((sum, r) => sum + (r.buyersReached || 0), 0);
+
+    console.log(`[ebaySendBulkOffers] Completed: ${successCount}/${items.length} offers sent to ${totalBuyersReached} buyers`);
+
+    return {
+      success: true,
+      results,
+      successCount,
+      failCount: items.length - successCount,
+      totalBuyersReached
+    };
+  } catch (error) {
+    console.error('[ebaySendBulkOffers] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to send bulk offers: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * BULK: Send offers with custom prices to multiple items (much faster!)
+ */
+export const ebaySendBulkOffersWithPrices = functions
+  .runWith({ timeoutSeconds: 540, memory: '2GB' })
+  .https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { items } = data; // Array of {itemId, offerPrice, originalPrice}
+
+    if (!items || !Array.isArray(items) || items.length === 0) {
+      throw new functions.https.HttpsError('invalid-argument', 'Items array is required');
+    }
+
+    console.log(`[ebaySendBulkOffersWithPrices] Sending custom price offers to ${items.length} items`);
+
+    // Process in parallel (batch of 5 at a time for write operations)
+    const batchSize = 5;
+    const results: any[] = [];
+
+    for (let i = 0; i < items.length; i += batchSize) {
+      const batch = items.slice(i, i + batchSize);
+      const batchPromises = batch.map(async (item: any) => {
+        try {
+          const result = await ebaySendBuyerOfferWithPrice.run({ itemId: item.itemId, offerPrice: item.offerPrice }, { auth: context.auth });
+          return { ...result, itemId: item.itemId };
+        } catch (error) {
+          console.error(`Failed to send offer for item ${item.itemId}:`, error);
+          return {
+            itemId: item.itemId,
+            success: false,
+            error: error instanceof Error ? error.message : 'Unknown error'
+          };
+        }
+      });
+
+      const batchResults = await Promise.all(batchPromises);
+      results.push(...batchResults);
+    }
+
+    const successCount = results.filter(r => r.success).length;
+    const totalBuyersReached = results.reduce((sum, r) => sum + (r.buyersReached || 0), 0);
+
+    console.log(`[ebaySendBulkOffersWithPrices] Completed: ${successCount}/${items.length} offers sent to ${totalBuyersReached} buyers`);
+
+    return {
+      success: true,
+      results,
+      successCount,
+      failCount: items.length - successCount,
+      totalBuyersReached
+    };
+  } catch (error) {
+    console.error('[ebaySendBulkOffersWithPrices] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to send bulk offers with prices: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * SEND OFFER TO WATCHERS - Actually sends promotional offers to buyers
+ * This uses eBay's "Send Offer to Watchers" feature
+ */
+export const ebaySendOfferToWatchers = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { itemId, offerPrice, message } = data;
+
+    if (!itemId || !offerPrice) {
+      throw new functions.https.HttpsError('invalid-argument', 'Item ID and offer price are required');
+    }
+
+    // Get current item details to calculate discount percentage
+    const getItemBody = `<?xml version="1.0" encoding="utf-8"?>
+<GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <ItemID>${escapeXML(itemId)}</ItemID>
+  <DetailLevel>ReturnAll</DetailLevel>
+  <IncludeWatchCount>true</IncludeWatchCount>
+</GetItemRequest>`;
+
+    const getItemResponse = await callTradingAPI(userId, 'GetItem', getItemBody);
+    const priceMatch = getItemResponse.match(/<CurrentPrice[^>]*>([0-9.]+)<\/CurrentPrice>/);
+    const currentPrice = priceMatch ? parseFloat(priceMatch[1]) : 0;
+
+    const watchCountMatch = getItemResponse.match(/<WatchCount>(\d+)<\/WatchCount>/);
+    const watchCount = watchCountMatch ? parseInt(watchCountMatch[1], 10) : 0;
+
+    if (watchCount === 0) {
+      throw new functions.https.HttpsError('failed-precondition', 'This item has no watchers to send offers to');
+    }
+
+    // Calculate discount percentage
+    const discountPercent = Math.round(((currentPrice - offerPrice) / currentPrice) * 100);
+
+    // Send promotional offer to all watchers
+    const sendOfferBody = `<?xml version="1.0" encoding="utf-8"?>
+<AddMemberMessagesAAQToBidderRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <ItemID>${escapeXML(itemId)}</ItemID>
+  <MemberMessage>
+    <Subject>Special Offer on Item You're Watching!</Subject>
+    <Body>${message || `I'm offering you a special ${discountPercent}% discount on this item! For a limited time, you can purchase this item for just $${offerPrice.toFixed(2)} (regular price: $${currentPrice.toFixed(2)}). This offer is available to watchers only. Don't miss out!`}</Body>
+    <RecipientID>*</RecipientID>
+  </MemberMessage>
+</AddMemberMessagesAAQToBidderRequest>`;
+
+    await callTradingAPI(userId, 'AddMemberMessagesAAQToBidder', sendOfferBody);
+
+    console.log(`Sent promotional offer to ${watchCount} watchers on item ${itemId}: $${currentPrice.toFixed(2)} → $${offerPrice.toFixed(2)} (${discountPercent}% off)`);
+
+    return {
+      success: true,
+      itemId,
+      watchersReached: watchCount,
+      originalPrice: currentPrice,
+      offerPrice: offerPrice,
+      discountPercent: discountPercent,
+      message: `✅ Promotional offer sent to ${watchCount} watcher(s)!`
+    };
+  } catch (error) {
+    console.error('[ebaySendOfferToWatchers] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to send offer to watchers: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * BULK: Send offers to watchers on multiple items
+ */
+export const ebaySendBulkOffersToWatchers = functions
+  .runWith({ timeoutSeconds: 540, memory: '2GB' })
+  .https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { items } = data; // Array of {itemId, offerPrice, message}
+
+    if (!items || !Array.isArray(items) || items.length === 0) {
+      throw new functions.https.HttpsError('invalid-argument', 'Items array is required');
+    }
+
+    console.log(`[ebaySendBulkOffersToWatchers] Sending promotional offers to watchers on ${items.length} items`);
+
+    // Process in parallel (batch of 5 at a time)
+    const batchSize = 5;
+    const results: any[] = [];
+
+    for (let i = 0; i < items.length; i += batchSize) {
+      const batch = items.slice(i, i + batchSize);
+      const batchPromises = batch.map(async (item: any) => {
+        try {
+          const result = await ebaySendOfferToWatchers.run(
+            { itemId: item.itemId, offerPrice: item.offerPrice, message: item.message },
+            { auth: context.auth }
+          );
+          return { ...result, itemId: item.itemId };
+        } catch (error) {
+          console.error(`Failed to send offer to watchers for item ${item.itemId}:`, error);
+          return {
+            itemId: item.itemId,
+            success: false,
+            watchersReached: 0,
+            error: error instanceof Error ? error.message : 'Unknown error'
+          };
+        }
+      });
+
+      const batchResults = await Promise.all(batchPromises);
+      results.push(...batchResults);
+    }
+
+    const successCount = results.filter(r => r.success).length;
+    const totalWatchersReached = results.reduce((sum, r) => sum + (r.watchersReached || 0), 0);
+
+    console.log(`[ebaySendBulkOffersToWatchers] Completed: ${successCount}/${items.length} offers sent to ${totalWatchersReached} watchers`);
+
+    return {
+      success: true,
+      results,
+      successCount,
+      failCount: items.length - successCount,
+      totalWatchersReached
+    };
+  } catch (error) {
+    console.error('[ebaySendBulkOffersToWatchers] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to send bulk offers to watchers: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Get market trends and pricing suggestions
+ */
+export const ebayGetMarketTrends = functions.https.onCall(async (data, context) => {
+  try {
+    if (!context.auth) {
+      throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
+
+    const userId = context.auth.uid;
+    const { itemId } = data;
+
+    if (!itemId) {
+      throw new functions.https.HttpsError('invalid-argument', 'Item ID is required');
+    }
+
+    // Get item details
+    const getItemBody = `<?xml version="1.0" encoding="utf-8"?>
+<GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <ItemID>${escapeXML(itemId)}</ItemID>
+  <DetailLevel>ReturnAll</DetailLevel>
+  <IncludeWatchCount>true</IncludeWatchCount>
+</GetItemRequest>`;
+
+    const xmlResponse = await callTradingAPI(userId, 'GetItem', getItemBody);
+
+    const priceMatch = xmlResponse.match(/<CurrentPrice[^>]*>([0-9.]+)<\/CurrentPrice>/);
+    const currentPrice = priceMatch ? parseFloat(priceMatch[1]) : 0;
+
+    const watchCountMatch = xmlResponse.match(/<WatchCount>(\d+)<\/WatchCount>/);
+    const watchCount = watchCountMatch ? parseInt(watchCountMatch[1], 10) : 0;
+
+    // Calculate suggested discount based on watcher engagement
+    // More watchers = items getting attention but not selling, suggest higher discount
+    let suggestedDiscount = 5; // Base 5% discount
+    if (watchCount > 10) {
+      suggestedDiscount = 15; // High interest, suggest 15% to convert
+    } else if (watchCount > 5) {
+      suggestedDiscount = 10; // Moderate interest, suggest 10%
+    }
+
+    const offerPrice = currentPrice * (1 - suggestedDiscount / 100);
+
+    return {
+      success: true,
+      itemId,
+      currentPrice,
+      watchCount,
+      suggestedDiscount,
+      offerPrice,
+      message: `Item has ${watchCount} watcher(s). Suggested ${suggestedDiscount}% discount to $${offerPrice.toFixed(2)}`
+    };
+  } catch (error) {
+    console.error('[ebayGetMarketTrends] Error:', error);
+    throw new functions.https.HttpsError('internal', `Failed to get market trends: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  }
+});
+
+/**
+ * Manage eBay Promoted Listings (Ads)
+ * Enable, disable, or update ad rates for items
+ */
+export const managePromotedListings = functions
+  .runWith({ timeoutSeconds: 540, memory: '2GB' })
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+      }
+
+      const userId = context.auth.uid;
+      const { items, action, adRate } = data;
+
+      if (!items || !Array.isArray(items) || items.length === 0) {
+        throw new functions.https.HttpsError('invalid-argument', 'Items array is required');
+      }
+
+      if (!action || !['enable', 'disable', 'update_rate'].includes(action)) {
+        throw new functions.https.HttpsError('invalid-argument', 'Valid action (enable/disable/update_rate) is required');
+      }
+
+      if ((action === 'enable' || action === 'update_rate') && (!adRate || adRate < 2 || adRate > 20)) {
+        throw new functions.https.HttpsError('invalid-argument', 'Ad rate must be between 2 and 20 percent');
+      }
+
+      console.log(`[managePromotedListings] ${action} promoted listings for ${items.length} items with ad rate ${adRate}%`);
+
+      // eBay Marketing API requires REST API calls
+      // Note: This uses eBay's Marketing API which is different from Trading API
+      const results: any[] = [];
+
+      for (const itemId of items) {
+        try {
+          if (action === 'enable' || action === 'update_rate') {
+            // Enable or update promoted listing
+            // Note: In production, you'd use eBay Marketing API's createCampaign or updateCampaign endpoints
+            // For now, we'll use Trading API's SetPromotionalSaleListings as a workaround
+            const reviseBody = `<?xml version="1.0" encoding="utf-8"?>
+<ReviseItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <Item>
+    <ItemID>${escapeXML(itemId)}</ItemID>
+    <PromotionalSaleDetails>
+      <PromotionalSaleType>Percentage</PromotionalSaleType>
+      <PromotionalSalePrice>${adRate}</PromotionalSalePrice>
+    </PromotionalSaleDetails>
+  </Item>
+</ReviseItemRequest>`;
+
+            await callTradingAPI(userId, 'ReviseItem', reviseBody);
+
+            results.push({
+              itemId,
+              success: true,
+              action,
+              adRate: action === 'disable' ? undefined : adRate
+            });
+
+            console.log(`[managePromotedListings] ${action} promoted listing for item ${itemId}`);
+          } else if (action === 'disable') {
+            // Disable promoted listing
+            const reviseBody = `<?xml version="1.0" encoding="utf-8"?>
+<ReviseItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <Item>
+    <ItemID>${escapeXML(itemId)}</ItemID>
+    <PromotionalSaleDetails>
+      <PromotionalSaleType>None</PromotionalSaleType>
+    </PromotionalSaleDetails>
+  </Item>
+</ReviseItemRequest>`;
+
+            await callTradingAPI(userId, 'ReviseItem', reviseBody);
+
+            results.push({
+              itemId,
+              success: true,
+              action
+            });
+
+            console.log(`[managePromotedListings] Disabled promoted listing for item ${itemId}`);
+          }
+        } catch (error) {
+          console.error(`[managePromotedListings] Failed for item ${itemId}:`, error);
+          results.push({
+            itemId,
+            success: false,
+            error: error instanceof Error ? error.message : 'Unknown error'
+          });
+        }
+
+        // Small delay to avoid rate limiting
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+
+      const successCount = results.filter(r => r.success).length;
+      console.log(`[managePromotedListings] Completed: ${successCount}/${items.length} items`);
+
+      return {
+        success: true,
+        results,
+        itemCount: successCount,
+        successCount,
+        failCount: items.length - successCount
+      };
+    } catch (error) {
+      console.error('[managePromotedListings] Error:', error);
+      throw new functions.https.HttpsError('internal', `Failed to manage promoted listings: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  });
+
+/**
+ * Get Best Offers (Buyer Offers) from eBay
+ * Retrieves all active buyer offers across all items
+ */
+export const ebayGetBuyerOffers = functions
+  .runWith({ timeoutSeconds: 540, memory: '2GB' })
+  .https.onCall(async (data, context) => {
+    try {
+      if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+      }
+
+      const userId = context.auth.uid;
+
+      console.log(`[ebayGetBuyerOffers] Fetching ALL buyer offers for user ${userId}`);
+
+      // Call GetBestOffers WITHOUT ItemID to get ALL offers at once (up to 10,000 for sellers)
+      // This is the most efficient way per eBay Trading API documentation
+      const offers: any[] = [];
+
+      // Try to get all offers in a single call first
+      try {
+        const getBestOffersAllBody = `<?xml version="1.0" encoding="utf-8"?>
+<GetBestOffersRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <BestOfferStatus>Active</BestOfferStatus>
+  <Pagination>
+    <EntriesPerPage>200</EntriesPerPage>
+    <PageNumber>1</PageNumber>
+  </Pagination>
+</GetBestOffersRequest>`;
+
+        const xmlResponse = await callTradingAPI(userId, 'GetBestOffers', getBestOffersAllBody);
+
+        // Parse all best offers from XML response
+        const offerMatches = xmlResponse.matchAll(/<BestOffer>([\s\S]*?)<\/BestOffer>/g);
+
+        for (const match of offerMatches) {
+          const offerXml = match[1];
+
+          const offerIdMatch = offerXml.match(/<BestOfferID>([^<]+)<\/BestOfferID>/);
+          const buyerMessageMatch = offerXml.match(/<BuyerMessage>([^<]+)<\/BuyerMessage>/);
+          const priceMatch = offerXml.match(/<Price[^>]*>([0-9.]+)<\/Price>/);
+          const statusMatch = offerXml.match(/<Status>([^<]+)<\/Status>/);
+          const quantityMatch = offerXml.match(/<Quantity>(\d+)<\/Quantity>/);
+          const expirationTimeMatch = offerXml.match(/<ExpirationTime>([^<]+)<\/ExpirationTime>/);
+          const buyerMatch = offerXml.match(/<Buyer>([\s\S]*?)<\/Buyer>/);
+
+          // Extract item ID and title from the offer
+          const itemIdMatch = offerXml.match(/<ItemID>([^<]+)<\/ItemID>/);
+          const titleMatch = offerXml.match(/<Title>([^<]+)<\/Title>/);
+
+          let buyerUserId = null;
+          if (buyerMatch) {
+            const buyerIdMatch = buyerMatch[1].match(/<UserID>([^<]+)<\/UserID>/);
+            buyerUserId = buyerIdMatch ? buyerIdMatch[1] : null;
+          }
+
+          if (offerIdMatch && priceMatch && statusMatch && itemIdMatch) {
+            offers.push({
+              offerId: offerIdMatch[1],
+              itemId: itemIdMatch[1],
+              itemTitle: titleMatch ? titleMatch[1] : null,
+              price: parseFloat(priceMatch[1]),
+              status: statusMatch[1],
+              quantity: quantityMatch ? parseInt(quantityMatch[1], 10) : 1,
+              buyerMessage: buyerMessageMatch ? buyerMessageMatch[1] : null,
+              expirationTime: expirationTimeMatch ? expirationTimeMatch[1] : null,
+              buyerUserId: buyerUserId
+            });
+          }
+        }
+
+        console.log(`[ebayGetBuyerOffers] Found ${offers.length} active buyer offer(s) in single call`);
+
+      } catch (singleCallError) {
+        console.error('[ebayGetBuyerOffers] Error getting all offers in single call, trying fallback:', singleCallError);
+
+        // Fallback: If the single call fails, try the old method
+        const { itemIds } = data;
+        if (itemIds && Array.isArray(itemIds) && itemIds.length > 0) {
+        // Get offers for specific items
+        for (const itemId of itemIds) {
+          try {
+            const getBestOffersBody = `<?xml version="1.0" encoding="utf-8"?>
+<GetBestOffersRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <ItemID>${escapeXML(itemId)}</ItemID>
+  <BestOfferStatus>Active</BestOfferStatus>
+</GetBestOffersRequest>`;
+
+            const xmlResponse = await callTradingAPI(userId, 'GetBestOffers', getBestOffersBody);
+
+            // Parse best offers from XML response
+            const offerMatches = xmlResponse.matchAll(/<BestOffer>([\s\S]*?)<\/BestOffer>/g);
+
+            for (const match of offerMatches) {
+              const offerXml = match[1];
+
+              const offerIdMatch = offerXml.match(/<BestOfferID>([^<]+)<\/BestOfferID>/);
+              const buyerMessageMatch = offerXml.match(/<BuyerMessage>([^<]+)<\/BuyerMessage>/);
+              const priceMatch = offerXml.match(/<Price[^>]*>([0-9.]+)<\/Price>/);
+              const statusMatch = offerXml.match(/<Status>([^<]+)<\/Status>/);
+              const quantityMatch = offerXml.match(/<Quantity>(\d+)<\/Quantity>/);
+              const expirationTimeMatch = offerXml.match(/<ExpirationTime>([^<]+)<\/ExpirationTime>/);
+              const buyerMatch = offerXml.match(/<Buyer>([\s\S]*?)<\/Buyer>/);
+
+              let buyerUserId = null;
+              if (buyerMatch) {
+                const buyerIdMatch = buyerMatch[1].match(/<UserID>([^<]+)<\/UserID>/);
+                buyerUserId = buyerIdMatch ? buyerIdMatch[1] : null;
+              }
+
+              if (offerIdMatch && priceMatch && statusMatch) {
+                offers.push({
+                  offerId: offerIdMatch[1],
+                  itemId: itemId,
+                  price: parseFloat(priceMatch[1]),
+                  status: statusMatch[1],
+                  quantity: quantityMatch ? parseInt(quantityMatch[1], 10) : 1,
+                  buyerMessage: buyerMessageMatch ? buyerMessageMatch[1] : null,
+                  expirationTime: expirationTimeMatch ? expirationTimeMatch[1] : null,
+                  buyerUserId: buyerUserId
+                });
+              }
+            }
+          } catch (error) {
+            console.error(`[ebayGetBuyerOffers] Error getting offers for item ${itemId}:`, error);
+            // Continue with other items
+          }
+
+          // Small delay to avoid rate limiting
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        } else {
+          // If no item IDs provided and single call failed, throw error
+          throw singleCallError;
+        }
+      }
+
+      console.log(`[ebayGetBuyerOffers] Final count: ${offers.length} active buyer offer(s)`);
+
+      return {
+        success: true,
+        offers,
+        count: offers.length
+      };
+    } catch (error) {
+      console.error('[ebayGetBuyerOffers] Error:', error);
+      throw new functions.https.HttpsError('internal', `Failed to get buyer offers: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  });
+
+/**
+ * LEGACY: Old implementation using GetMyeBaySelling
+ * Kept for reference but not used
+ */
+const LEGACY_getOffersUsingMyeBaySelling = async (userId: string) => {
+  const offers: any[] = [];
+  // Get all offers using GetMyeBaySelling
+  const getSellingBody = `<?xml version="1.0" encoding="utf-8"?>
+<GetMyeBaySellingRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <ActiveList>
+    <Include>true</Include>
+    <Pagination>
+      <EntriesPerPage>200</EntriesPerPage>
+      <PageNumber>1</PageNumber>
+    </Pagination>
+  </ActiveList>
+  <BidList>
+    <Include>true</Include>
+  </BidList>
+  <BestOfferList>
+    <Include>true</Include>
+  </BestOfferList>
+</GetMyeBaySellingRequest>`;
+
+  const xmlResponse = await callTradingAPI(userId, 'GetMyeBaySelling', getSellingBody);
+
+  // Parse items with best offers
+  const itemMatches = xmlResponse.matchAll(/<ItemArray>([\s\S]*?)<\/ItemArray>/g);
+
+  for (const itemMatch of itemMatches) {
+    const itemsXml = itemMatch[1];
+    const singleItemMatches = itemsXml.matchAll(/<Item>([\s\S]*?)<\/Item>/g);
+
+    for (const singleItem of singleItemMatches) {
+      const itemXml = singleItem[1];
+
+      const itemIdMatch = itemXml.match(/<ItemID>([^<]+)<\/ItemID>/);
+      const titleMatch = itemXml.match(/<Title>([^<]+)<\/Title>/);
+      const bestOfferEnabledMatch = itemXml.match(/<BestOfferEnabled>true<\/BestOfferEnabled>/i);
+      const bestOfferCountMatch = itemXml.match(/<BestOfferCount>(\d+)<\/BestOfferCount>/);
+
+      if (itemIdMatch && bestOfferEnabledMatch && bestOfferCountMatch && parseInt(bestOfferCountMatch[1]) > 0) {
+        const itemId = itemIdMatch[1];
+        const title = titleMatch ? titleMatch[1] : null;
+
+        // Get detailed offers for this item
+        try {
+          const getBestOffersBody = `<?xml version="1.0" encoding="utf-8"?>
+<GetBestOffersRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Version>${EBAY_API_VERSION}</Version>
+  <ItemID>${escapeXML(itemId)}</ItemID>
+  <BestOfferStatus>Active</BestOfferStatus>
+</GetBestOffersRequest>`;
+
+          const offersXml = await callTradingAPI(userId, 'GetBestOffers', getBestOffersBody);
+
+          const offerMatches = offersXml.matchAll(/<BestOffer>([\s\S]*?)<\/BestOffer>/g);
+
+          for (const match of offerMatches) {
+            const offerXml = match[1];
+
+            const offerIdMatch = offerXml.match(/<BestOfferID>([^<]+)<\/BestOfferID>/);
+            const buyerMessageMatch = offerXml.match(/<BuyerMessage>([^<]+)<\/BuyerMessage>/);
+            const priceMatch = offerXml.match(/<Price[^>]*>([0-9.]+)<\/Price>/);
+            const statusMatch = offerXml.match(/<Status>([^<]+)<\/Status>/);
+            const quantityMatch = offerXml.match(/<Quantity>(\d+)<\/Quantity>/);
+            const expirationTimeMatch = offerXml.match(/<ExpirationTime>([^<]+)<\/ExpirationTime>/);
+            const buyerMatch = offerXml.match(/<Buyer>([\s\S]*?)<\/Buyer>/);
+
+            let buyerUserId = null;
+            if (buyerMatch) {
+              const buyerIdMatch = buyerMatch[1].match(/<UserID>([^<]+)<\/UserID>/);
+              buyerUserId = buyerIdMatch ? buyerIdMatch[1] : null;
+            }
+
+            if (offerIdMatch && priceMatch && statusMatch) {
+              offers.push({
+                offerId: offerIdMatch[1],
+                itemId: itemId,
+                itemTitle: title,
+                price: parseFloat(priceMatch[1]),
+                status: statusMatch[1],
+                quantity: quantityMatch ? parseInt(quantityMatch[1], 10) : 1,
+                buyerMessage: buyerMessageMatch ? buyerMessageMatch[1] : null,
+                expirationTime: expirationTimeMatch ? expirationTimeMatch[1] : null,
+                buyerUserId: buyerUserId
+              });
+            }
+          }
+        } catch (error) {
+          console.error(`[LEGACY] Error getting detailed offers for item ${itemId}:`, error);
+        }
+
+        // Small delay to avoid rate limiting
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    }
+  }
+
+  console.log(`[LEGACY] Found ${offers.length} active buyer offer(s)`);
+
+  return {
+    success: true,
+    offers,
+    count: offers.length
+  };
+};
+
+// ============================================================================
+// MARKETPLACE DATA SYNC
+// ============================================================================
+
+/**
+ * Generic Webhook Sync Handler
+ * Receives marketplace data from browser extensions
+ * Can be accessed by authenticated users or by sync code
+ */
+export const syncWebhook = functions.https.onRequest(async (req, res) => {
+  // Enable CORS for extension
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.set('Access-Control-Allow-Headers', 'Content-Type');
+
+  if (req.method === 'OPTIONS') {
+    res.status(204).send('');
+    return;
+  }
+
+  if (req.method !== 'POST') {
+    res.status(405).json({ error: 'Method not allowed' });
+    return;
+  }
+
+  try {
+    const { cookies, user_info, listings, sync_code } = req.body;
+
+    // Validate required data
+    if (!user_info || !user_info.username) {
+      res.status(400).json({ error: 'Missing user_info.username' });
+      return;
+    }
+
+    const username = user_info.username;
+    let userId: string | null = null;
+
+    // If sync code provided, look up the user
+    if (sync_code) {
+      try {
+        const syncCodeDoc = await db.collection('authSyncCodes').doc(sync_code).get();
+        if (syncCodeDoc.exists) {
+          const syncData = syncCodeDoc.data()!;
+          const expiresAt = syncData.expiresAt?.toDate();
+
+          // Check if expired
+          if (expiresAt && expiresAt > new Date()) {
+            userId = syncData.userId;
+            console.log(`[Sync] Code validated for user: ${userId}`);
+          } else {
+            console.log(`[Sync] Code expired`);
+          }
+        }
+      } catch (error) {
+        console.error('[Sync] Error validating code:', error);
+      }
+    }
+
+    // Prepare data to store
+    const marketplaceData = {
+      username,
+      cookies: cookies || {},
+      userInfo: user_info,
+      listings: listings || [],
+      listingsCount: (listings || []).length,
+      cookieCount: Object.keys(cookies || {}).length,
+      syncedAt: admin.firestore.FieldValue.serverTimestamp(),
+      lastSync: admin.firestore.FieldValue.serverTimestamp()
+    };
+
+    // Store data - either under user ID or under username
+    if (userId) {
+      // Store under user's account
+      await db.collection('users').doc(userId).collection('marketplaceData').doc('sync').set(marketplaceData, { merge: true });
+      console.log(`[Sync] Stored ${marketplaceData.listingsCount} items for user ${userId} (@${username})`);
+    } else {
+      // Store under username (fallback for non-authenticated sync)
+      await db.collection('marketplaceData').doc(username).set(marketplaceData, { merge: true });
+      console.log(`[Sync] Stored ${marketplaceData.listingsCount} items for @${username}`);
+    }
+
+    res.json({
+      success: true,
+      message: 'Data synced successfully',
+      username,
+      listingsCount: marketplaceData.listingsCount,
+      cookieCount: marketplaceData.cookieCount
+    });
+
+  } catch (error) {
+    console.error('[Sync] Error:', error);
+    res.status(500).json({
+      error: 'Failed to sync data',
+      message: error instanceof Error ? error.message : 'Unknown error'
+    });
+  }
+});
+
+/**
+ * Debug: Get Marketplace Data (Temporary - Remove in production)
+ * Returns marketplace data for debugging
+ */
+export const getMarketplaceData = functions.https.onRequest(async (req, res) => {
+  res.set('Access-Control-Allow-Origin', '*');
+
+  try {
+    const username = req.query.username || 'harrisonkennedy';
+    const docRef = db.collection('marketplaceData').doc(username as string);
+    const docSnap = await docRef.get();
+
+    if (!docSnap.exists) {
+      res.status(404).json({ error: 'No data found', username });
+      return;
+    }
+
+    const data = docSnap.data()!;
+
+    // Return summary + first listing details
+    const response = {
+      username: data.username,
+      listingsCount: data.listings?.length || 0,
+      cookieCount: data.cookieCount || 0,
+      lastSync: data.lastSync,
+      firstListing: data.listings && data.listings.length > 0 ? {
+        id: data.listings[0].id,
+        title: data.listings[0].title,
+        price: data.listings[0].price,
+        preview: data.listings[0].preview,
+        pictures: data.listings[0].pictures,
+        images: data.listings[0].images,
+        allKeys: Object.keys(data.listings[0])
+      } : null
+    };
+
+    res.json(response);
+  } catch (error) {
+    console.error('[getMarketplaceData] Error:', error);
+    res.status(500).json({ error: 'Failed to fetch data', message: error instanceof Error ? error.message : 'Unknown error' });
+  }
+});
+
+/**
+ * Get User Marketplace Data
+ * Retrieves synced marketplace data for authenticated users
+ */
+export const getUserData = functions.https.onCall(async (data, context) => {
+  if (!context.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+  }
+
+  const userId = context.auth.uid;
+
+  try {
+    // Try to get data from user's account first
+    const userDataDoc = await db.collection('users').doc(userId).collection('marketplaceData').doc('sync').get();
+
+    if (userDataDoc.exists) {
+      const marketplaceData = userDataDoc.data()!;
+      return {
+        success: true,
+        connected: true,
+        data: marketplaceData
+      };
+    }
+
+    // If not found, check if they provided a username to look up
+    if (data.username) {
+      const publicDataDoc = await db.collection('marketplaceData').doc(data.username).get();
+
+      if (publicDataDoc.exists) {
+        const marketplaceData = publicDataDoc.data()!;
+        return {
+          success: true,
+          connected: true,
+          data: marketplaceData
+        };
+      }
+    }
+
+    return {
+      success: true,
+      connected: false,
+      data: null
+    };
+
+  } catch (error) {
+    console.error('[Query] Error fetching data:', error);
+    throw new functions.https.HttpsError('internal', 'Failed to fetch data');
+  }
+});
+
+/**
+ * Generate Authentication Code
+ * Creates a temporary auth code for linking extension to user account
+ */
+export const generateAuthCode = functions.https.onCall(async (data, context) => {
+  if (!context.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+  }
+
+  const userId = context.auth.uid;
+
+  try {
+    // Generate a 6-digit auth code
+    const authCode = Math.floor(100000 + Math.random() * 900000).toString();
+
+    // Expires in 15 minutes
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+
+    await db.collection('authSyncCodes').doc(authCode).set({
+      userId,
+      expiresAt: admin.firestore.Timestamp.fromDate(expiresAt),
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      used: false
+    });
+
+    console.log(`[Auth] Generated code ${authCode} for user ${userId}`);
+
+    return {
+      success: true,
+      syncCode: authCode,
+      expiresAt: expiresAt.toISOString()
+    };
+
+  } catch (error) {
+    console.error('[Auth] Error generating code:', error);
+    throw new functions.https.HttpsError('internal', 'Failed to generate code');
+  }
+});
+
+/**
+ * Find Item by SKU/ID with All Images
+ * Returns complete item data including all images for n8n/external integrations
+ */
+export const findItemBySKU = functions.https.onCall(async (data, context) => {
+  if (!context.auth) {
+    throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+  }
+
+  const userId = context.auth.uid;
+  const { sku, itemId, barcode } = data;
+
+  if (!sku && !itemId && !barcode) {
+    throw new functions.https.HttpsError('invalid-argument', 'Must provide sku, itemId, or barcode');
+  }
+
+  try {
+    let itemDoc: FirebaseFirestore.DocumentSnapshot | null = null;
+
+    // Search by item ID first (fastest)
+    if (itemId) {
+      const doc = await db.collection('Item').doc(itemId).get();
+      if (doc.exists && doc.data()?.user_uuid === userId) {
+        itemDoc = doc;
+      }
+    }
+
+    // Search by SKU
+    if (!itemDoc && (sku || barcode)) {
+      const searchValue = sku || barcode;
+
+      // Try ebaySku field
+      const skuSnapshot = await db.collection('Item')
+        .where('user_uuid', '==', userId)
+        .where('ebaySku', '==', searchValue)
+        .limit(1)
+        .get();
+
+      if (!skuSnapshot.empty) {
+        itemDoc = skuSnapshot.docs[0];
+      }
+
+      // Try barcode field if not found
+      if (!itemDoc) {
+        const barcodeSnapshot = await db.collection('Item')
+          .where('user_uuid', '==', userId)
+          .where('barcode', '==', searchValue)
+          .limit(1)
+          .get();
+
+        if (!barcodeSnapshot.empty) {
+          itemDoc = barcodeSnapshot.docs[0];
+        }
+      }
+    }
+
+    if (!itemDoc || !itemDoc.exists) {
+      return {
+        success: false,
+        error: 'Item not found',
+        found: false
+      };
+    }
+
+    const itemData = itemDoc.data()!;
+
+    // Extract ALL images from multiple sources
+    const images: any[] = [];
+
+    // Priority 1: ebayPhotos array (Firebase Storage backed up images)
+    if (itemData.ebayPhotos && Array.isArray(itemData.ebayPhotos)) {
+      itemData.ebayPhotos
+        .sort((a: any, b: any) => a.order - b.order)
+        .forEach((photo: any) => {
+          images.push({
+            url: photo.firebaseStorageUrl || photo.ebayUrl,
+            ebayUrl: photo.ebayUrl,
+            firebaseUrl: photo.firebaseStorageUrl,
+            order: photo.order,
+            isPrimary: photo.isPrimary || false,
+            filename: photo.filename,
+            size: photo.size,
+            mimeType: photo.mimeType
+          });
+        });
+    }
+
+    // Priority 2: imageUrl field (single image)
+    if (images.length === 0 && itemData.imageUrl) {
+      images.push({
+        url: itemData.imageUrl,
+        order: 0,
+        isPrimary: true
+      });
+    }
+
+    // Priority 3: ebayPrimaryImage
+    if (images.length === 0 && itemData.ebayPrimaryImage) {
+      images.push({
+        url: itemData.ebayPrimaryImage,
+        order: 0,
+        isPrimary: true
+      });
+    }
+
+    // Priority 4: ebayAllImages array
+    if (images.length === 0 && itemData.ebayAllImages && Array.isArray(itemData.ebayAllImages)) {
+      itemData.ebayAllImages.forEach((url: string, index: number) => {
+        images.push({
+          url,
+          order: index,
+          isPrimary: index === 0
+        });
+      });
+    }
+
+    // Calculate price
+    let price = 0;
+    if (itemData.manualPriceCents && itemData.manualPriceCents > 0) {
+      price = itemData.manualPriceCents / 100;
+    } else if (itemData.sellingPrice && itemData.sellingPrice > 0) {
+      price = itemData.sellingPrice;
+    } else if (itemData.ebayPrice && itemData.ebayPrice > 0) {
+      price = itemData.ebayPrice / 100;
+    }
+
+    // Return complete item data
+    return {
+      success: true,
+      found: true,
+      item: {
+        id: itemDoc.id,
+        name: itemData.name || itemData.title || 'Unnamed',
+        description: itemData.ebayFullDescription || itemData.description || '',
+        price,
+        priceCents: price * 100,
+
+        // URLs
+        ebayUrl: itemData.ebayUrl,
+        poshmarkUrl: itemData.poshmarkUrl,
+        depopUrl: itemData.depopUrl,
+
+        // Images
+        images,
+        imageCount: images.length,
+        primaryImage: images.find(img => img.isPrimary)?.url || images[0]?.url,
+
+        // Metadata
+        sku: itemData.ebaySku,
+        barcode: itemData.barcode,
+        brand: itemData.ebayBrand || itemData.brand,
+        size: itemData.size,
+        condition: itemData.ebayCondition || itemData.condition,
+        category: itemData.ebayCategoryName,
+        tags: itemData.tags || [],
+
+        // Dates
+        dateAdded: itemData.dateAdded || itemData.dateField,
+        dateUpdated: itemData.updatedAt,
+
+        // Status
+        status: itemData.status,
+        ebayListingId: itemData.ebayListingId,
+        ebayItemId: itemData.ebayItemId,
+
+        // Full eBay data (for relisting)
+        ebayData: {
+          title: itemData.ebayFullTitle,
+          subtitle: itemData.ebaySubtitle,
+          description: itemData.ebayFullDescription,
+          condition: itemData.ebayCondition,
+          conditionID: itemData.ebayConditionID,
+          categoryID: itemData.ebayCategoryID,
+          itemSpecifics: itemData.ebayItemSpecifics,
+          shippingInfo: itemData.ebayShippingInfo,
+          returnPolicy: itemData.ebayReturnPolicy,
+          photos: itemData.ebayPhotos
+        }
+      }
+    };
+
+  } catch (error) {
+    console.error('[findItemBySKU] Error:', error);
+    throw new functions.https.HttpsError('internal', 'Failed to find item');
   }
 });

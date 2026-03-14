@@ -15,7 +15,8 @@ interface SearchAndFilterProps {
 }
 
 const STATUS_OPTIONS: (ItemStatus | 'All')[] = ['All', 'Active', 'Inactive', 'SOLD'];
-const TAG_OPTIONS: ItemTag[] = ['Hoodie', 'Jersey', 'Polo', 'Pullover/Jackets', 'T-shirts', 'Bottoms'];
+// Tag options hidden in modern UI
+// const TAG_OPTIONS: ItemTag[] = ['Hoodie', 'Jersey', 'Polo', 'Pullover/Jackets', 'T-shirts', 'Bottoms'];
 
 // Smart filter presets for reselling workflow
 const FILTER_PRESETS = [
@@ -34,7 +35,7 @@ export const SearchAndFilter: React.FC<SearchAndFilterProps> = ({
   statusFilter,
   onStatusChange,
   tagFilters,
-  onTagToggle,
+  onTagToggle: _onTagToggle, // Hidden in modern UI
   onResetFilters,
   onPresetFilter,
 }) => {
@@ -137,25 +138,8 @@ export const SearchAndFilter: React.FC<SearchAndFilterProps> = ({
             </div>
           </div>
 
-          {/* Tag Filter */}
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-gray-400">Tags</label>
-            <div className="flex flex-wrap gap-1.5">
-              {TAG_OPTIONS.map((tag) => (
-                <button
-                  key={tag}
-                  onClick={() => onTagToggle(tag)}
-                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
-                    tagFilters.includes(tag)
-                      ? 'bg-purple-600 text-white'
-                      : 'bg-gray-700 text-gray-300 hover:bg-gray-600'
-                  }`}
-                >
-                  {tag}
-                </button>
-              ))}
-            </div>
-          </div>
+          {/* Tag Filter - HIDDEN (modern clean UI) */}
+          {/* Keeping tag functionality in code but hiding UI */}
         </div>
       )}
     </div>

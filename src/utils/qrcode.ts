@@ -23,6 +23,19 @@ export function generateQRCodeUrl(itemId: string, size: number = 200): string {
 }
 
 /**
+ * Generates a QR code that encodes the barcode directly (not a URL)
+ *
+ * @param barcode - The barcode to encode
+ * @param size - QR code size in pixels (default: 200)
+ * @returns Google Charts API URL that renders the QR code
+ */
+export function generateBarcodeQRCodeUrl(barcode: string, size: number = 200): string {
+  // Google Charts QR Code API - encode barcode directly
+  const qrApiUrl = `https://chart.googleapis.com/chart?chs=${size}x${size}&cht=qr&chl=${encodeURIComponent(barcode)}`;
+  return qrApiUrl;
+}
+
+/**
  * Gets the item detail page URL
  *
  * @param itemId - The item's unique ID

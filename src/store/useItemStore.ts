@@ -3,9 +3,9 @@ import { create } from 'zustand';
 import { immer } from 'zustand/middleware/immer';
 import type { Item, ItemStats, FilterOptions, SortOption } from '../types/item';
 import { database } from '../lib/database/client';
-import { INITIAL_ITEMS } from '../data/initial-items';
 import { generateBarcode } from '../services/barcodes';
 import { backfillBarcodes, countItemsNeedingBarcodes } from '../services/backfillBarcodes';
+import { backfillEbayUrls, countItemsNeedingEbayUrls } from '../services/backfillEbayUrls';
 
 interface ItemState {
   items: Item[];
@@ -31,6 +31,8 @@ interface ItemState {
   resetFilters: () => void;
   backfillBarcodesForExistingItems: () => Promise<{ success: boolean; itemsUpdated: number }>;
   countItemsNeedingBarcodes: () => Promise<number>;
+  backfillEbayUrlsForExistingItems: () => Promise<{ success: boolean; itemsUpdated: number }>;
+  countItemsNeedingEbayUrls: () => Promise<number>;
 }
 
 const defaultFilterOptions: FilterOptions = {
@@ -44,6 +46,28 @@ const defaultSortOption: SortOption = {
   direction: 'desc',
 };
 
+// Extract size from an eBay listing title as a last-resort fallback
+const extractSizeFromTitle = (title: string): string => {
+  const sizePatterns = [
+    /\b(xxs|xs|small|medium|large|x-large|xx-large|xxx-large)\b/i,
+    /\b(2xs|3xs|4xs|s|m|l|xl|2xl|3xl|4xl|xxl|xxxl|xxxxl)\b/i,
+    /\bsize\s*(\w+)\b/i,
+    /\bmens?\s*(xxs|xs|s|m|l|xl|xxl|xxxl|2xl|3xl|4xl)\b/i,
+  ];
+  for (const pattern of sizePatterns) {
+    const match = title.match(pattern);
+    if (match) {
+      const size = match[1] || match[0];
+      const sizeMap: Record<string, string> = {
+        'small': 'S', 'medium': 'M', 'large': 'L',
+        'x-large': 'XL', 'xx-large': 'XXL', 'xxx-large': 'XXXL',
+      };
+      return sizeMap[size.toLowerCase()] || size.toUpperCase();
+    }
+  }
+  return '';
+};
+
 // Helper to transform database row (Item) to Item
 const transformDbItem = (dbItem: any): Item => {
   // Extract hangerId from notes if present (format: "Hanger: H123. Other notes")
@@ -51,29 +75,53 @@ const transformDbItem = (dbItem: any): Item => {
   const hangerMatch = notesStr.match(/Hanger:\s*([^\.\s]+)/);
   const hangerId = hangerMatch ? hangerMatch[1] : '';
   const cleanedNotes = notesStr.replace(/Hanger:\s*[^\.\s]+\.\s*/, '').trim();
-  
+
+  // Pull eBay item specifics from nested ebayData or top-level
+  const ebayItemSpecifics: Record<string, string | string[]> =
+    dbItem.ebayData?.itemSpecifics || dbItem.ebayItemSpecifics || {};
+
+  // Use stored size (user-edited or eBay-imported) first,
+  // then fall back to raw eBay item specifics,
+  // finally try to extract size from the listing title
+  const ebaySize =
+    dbItem.size ||
+    (ebayItemSpecifics['Size'] as string) ||
+    (ebayItemSpecifics['Jersey Size'] as string) ||
+    extractSizeFromTitle(dbItem.title || '') ||
+    '';
+
   return {
     id: dbItem.id,
     name: dbItem.title || '',
-    size: dbItem.size || '',
+    size: ebaySize,
     status: dbItem.status === 'SOLD' ? 'SOLD' : dbItem.status === 'IN_STOCK' ? 'Active' : 'Inactive',
     hangerStatus: hangerId !== 'None' && hangerId ? 'assigned' : '',
     hangerId: hangerId !== 'None' ? hangerId : '',
     tags: (dbItem.normalizedTags || []).slice(0, 5),
     ebayUrl: dbItem.ebayUrl || undefined,
+    ebayListingId: dbItem.ebayListingId || undefined,
     poshmarkUrl: dbItem.poshmarkUrl || undefined,
     depopUrl: dbItem.depopUrl || undefined,
     imageUrl: dbItem.imageUrls?.[0] || undefined,
     costPrice: dbItem.purchasePriceCents ? dbItem.purchasePriceCents / 100 : 0,
     sellingPrice: dbItem.manualPriceCents ? dbItem.manualPriceCents / 100 : 0,
     ebayFees: 0,
-    netProfit: dbItem.soldPriceCents && dbItem.purchasePriceCents 
-      ? (dbItem.soldPriceCents - dbItem.purchasePriceCents) / 100 
+    netProfit: dbItem.soldPriceCents && dbItem.purchasePriceCents
+      ? (dbItem.soldPriceCents - dbItem.purchasePriceCents) / 100
       : 0,
     dateField: dbItem.soldDate || dbItem.purchaseDate || dbItem.createdAt,
     notes: cleanedNotes || dbItem.conditionNotes || '',
     dateAdded: dbItem.createdAt,
     barcode: dbItem.barcode || undefined,
+    ebayQuantity: dbItem.ebayQuantity || undefined,
+    ebayItemSpecifics: Object.keys(ebayItemSpecifics).length > 0 ? ebayItemSpecifics : undefined,
+    delistedConfirmed: dbItem.delistedConfirmed || undefined,
+    delistedConfirmedAt: dbItem.delistedConfirmedAt || undefined,
+    jerseyNumber: dbItem.jerseyNumber || undefined,
+    lastScannedDate: dbItem.lastScannedDate || undefined,
+    scanCount: dbItem.scanCount || undefined,
+    physicalLocation: dbItem.physicalLocation || undefined,
+    verificationStatus: dbItem.verificationStatus || undefined,
   };
 };
 
@@ -82,14 +130,14 @@ const transformItemToDb = (item: Partial<Item>, userId: string) => ({
   user_uuid: userId,
   title: item.name,
   size: item.size,
-  status: item.status === 'Active' ? 'IN_STOCK' : 
+  status: item.status === 'Active' ? 'IN_STOCK' :
           item.status === 'SOLD' ? 'SOLD' : 'IN_STOCK',
   normalizedTags: item.tags || [],
   imageUrls: item.imageUrl ? [item.imageUrl] : [],
   manualPriceCents: item.sellingPrice ? Math.round(item.sellingPrice * 100) : null,
   purchasePriceCents: item.costPrice ? Math.round(item.costPrice * 100) : null,
-  soldPriceCents: item.status === 'SOLD' && item.sellingPrice 
-    ? Math.round(item.sellingPrice * 100) 
+  soldPriceCents: item.status === 'SOLD' && item.sellingPrice
+    ? Math.round(item.sellingPrice * 100)
     : null,
   soldDate: item.status === 'SOLD' ? item.dateField || new Date().toISOString() : null,
   purchaseDate: item.dateField || new Date().toISOString(),
@@ -99,6 +147,7 @@ const transformItemToDb = (item: Partial<Item>, userId: string) => ({
   category: 'Clothing',
   barcode: item.barcode || null,
   ebayUrl: item.ebayUrl || null,
+  ebayListingId: item.ebayListingId || null,
   poshmarkUrl: item.poshmarkUrl || null,
   depopUrl: item.depopUrl || null,
 });
@@ -143,36 +192,16 @@ export const useItemStore = create<ItemState>()(
 
         console.log('📦 Fetched items:', dbItems?.length, 'Error:', fetchError);
         console.log('📦 First item:', dbItems?.[0]);
+        console.log('📦 Barcodes in fetched items:', dbItems?.map((item: any) => ({ id: item.id, barcode: item.barcode })).slice(0, 5));
         
         if (fetchError) {
           console.error('❌ Fetch error details:', JSON.stringify(fetchError, null, 2));
           throw fetchError;
         }
 
-        // If no items exist, load initial data for this user
-        if (!dbItems || dbItems.length === 0) {
-          // Transform and insert initial items
-          const itemsToInsert = INITIAL_ITEMS.map((item) => 
-            transformItemToDb({
-              ...item,
-              id: undefined, // Let database generate ID
-              dateAdded: new Date(Date.now() - (INITIAL_ITEMS.length - INITIAL_ITEMS.indexOf(item)) * 24 * 60 * 60 * 1000).toISOString(),
-            }, user.id)
-          );
-
-          const { data: insertedItems, error: insertError } = await (database as any)
-            .from('Item')
-            .insert(itemsToInsert as any)
-            .select();
-
-          if (insertError) throw insertError;
-
-          const items = (insertedItems || []).map(transformDbItem);
-          set({ items, filteredItems: items });
-        } else {
-          const items = dbItems.map(transformDbItem);
-          set({ items, filteredItems: items });
-        }
+        const items = (dbItems || []).map(transformDbItem);
+        console.log('📦 Transformed items with barcodes:', items.filter((i: Item) => i.barcode).length, 'of', items.length);
+        set({ items, filteredItems: items });
         
         get().applyFilters();
       } catch (error) {
@@ -303,21 +332,26 @@ export const useItemStore = create<ItemState>()(
         const { data: { user } } = await database.auth.getUser();
         if (!user) throw new Error('User not authenticated');
 
-        // Security: Add explicit user_uuid check (defense-in-depth)
         const { error: deleteError } = await (database as any)
           .from('Item')
           .delete()
           .eq('id', id)
           .eq('user_uuid', user.id);
 
-        if (deleteError) throw deleteError;
-        
+        if (deleteError) {
+          console.error('[deleteItem] Firestore delete failed:', deleteError);
+          throw deleteError;
+        }
+
+        console.log('[deleteItem] Successfully deleted from Firestore:', id);
+
         set((state) => {
           state.items = state.items.filter((item) => item.id !== id);
         });
-        
+
         get().applyFilters();
       } catch (error) {
+        console.error('[deleteItem] Error:', error);
         set({ error: error instanceof Error ? error.message : 'Failed to delete item' });
         throw error;
       } finally {
@@ -465,6 +499,47 @@ export const useItemStore = create<ItemState>()(
         return await countItemsNeedingBarcodes(user.id, database);
       } catch (error) {
         console.error('Failed to count items needing barcodes:', error);
+        return 0;
+      }
+    },
+
+    backfillEbayUrlsForExistingItems: async () => {
+      set({ isLoading: true, error: null });
+
+      try {
+        const { data: { user } } = await database.auth.getUser();
+        if (!user) throw new Error('User not authenticated');
+
+        console.log('🚀 Starting eBay URL backfill...');
+        const result = await backfillEbayUrls(user.id);
+
+        if (result.success) {
+          // Reload items to show new URLs
+          await get().loadItems();
+          console.log(`✅ Backfill complete! ${result.itemsUpdated} items updated`);
+        }
+
+        return {
+          success: result.success,
+          itemsUpdated: result.itemsUpdated,
+        };
+      } catch (error) {
+        console.error('❌ eBay URL backfill failed:', error);
+        set({ error: error instanceof Error ? error.message : 'Failed to backfill eBay URLs' });
+        return { success: false, itemsUpdated: 0 };
+      } finally {
+        set({ isLoading: false });
+      }
+    },
+
+    countItemsNeedingEbayUrls: async () => {
+      try {
+        const { data: { user } } = await database.auth.getUser();
+        if (!user) return 0;
+
+        return await countItemsNeedingEbayUrls(user.id);
+      } catch (error) {
+        console.error('Failed to count items needing eBay URLs:', error);
         return 0;
       }
     },

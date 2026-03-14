@@ -1,9 +1,28 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
+import * as Sentry from '@sentry/react'
 import App from './App.tsx'
 import './index.css'
 import { PerformanceMonitor, ErrorTracker } from './lib/performance'
-import { Analytics } from '@vercel/analytics/react'
+
+// Initialize Sentry for error tracking and monitoring
+Sentry.init({
+  dsn: "https://90db4901ac85b08411a08a533f431358@o4510479986720768.ingest.us.sentry.io/4510480007495680",
+  integrations: [
+    Sentry.browserTracingIntegration(),
+    Sentry.replayIntegration({
+      maskAllText: false,
+      blockAllMedia: false,
+    }),
+  ],
+  tracesSampleRate: 1.0, // Capture 100% of the transactions
+  tracePropagationTargets: ["localhost", /^https:\/\/closet-da8f2\.web\.app/],
+  replaysSessionSampleRate: 0.1, // 10% of sessions
+  replaysOnErrorSampleRate: 1.0, // 100% of errors
+  environment: import.meta.env.MODE,
+  enabled: import.meta.env.PROD, // Only enable in production
+  sendDefaultPii: true,
+})
 
 // Set up global error handlers in production
 if (import.meta.env.PROD) {
@@ -17,7 +36,8 @@ if (import.meta.env.PROD) {
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
-    <Analytics />
+    <Sentry.ErrorBoundary fallback={<div className="min-h-screen bg-gray-900 flex items-center justify-center text-white">An error occurred. Please refresh the page.</div>}>
+      <App />
+    </Sentry.ErrorBoundary>
   </React.StrictMode>,
 )

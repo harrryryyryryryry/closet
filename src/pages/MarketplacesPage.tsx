@@ -1,1253 +1,831 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { ExternalLink, CheckCircle, XCircle, RefreshCw, Cookie, Shield, Clock, AlertCircle, Chrome, HelpCircle, Download, Import, Terminal } from 'lucide-react';
+/**
+ * eBay Buyer Offers Page
+ * Send promotional offers to buyers watching your items
+ */
+
+import { useState, useEffect } from 'react';
+import { motion } from 'framer-motion';
+import { Package, RefreshCw, Send, CheckSquare, Square, Clock } from 'lucide-react';
 import { Button } from '../components/ui/Button';
-import { database } from '../lib/database/client';
+import { Card, CardContent } from '../components/ui/Card';
 import { toast } from 'sonner';
-import { DiagnosticsModal } from '../components/DiagnosticsModal';
+import { useEbayAuth } from '../hooks/useEbayAuth';
+import { ebayService } from '../services/ebayService';
+import { collection, getDocs, query, where, getFirestore, addDoc, Timestamp } from 'firebase/firestore';
+import { app } from '../lib/firebase/client';
+import { Item } from '../types/item';
+import { useAuthStore } from '../store/useAuthStore';
 
-interface MarketplaceConnection {
-  marketplace: 'ebay' | 'poshmark' | 'depop';
-  connected: boolean;
-  lastValidated?: string;
-  expiresAt?: string;
-  cookieCount?: number;
-  email?: string;
+const db = getFirestore(app);
+
+interface ItemWithEngagement extends Item {
+  watchCount?: number;
+  suggestedDiscount?: number;
+  isLoading?: boolean;
+  isSelected?: boolean;
+  customOfferPrice?: number; // Custom offer price in cents
+  liveCurrentPrice?: number; // ACTUAL live eBay price in cents
+  currentOfferPrice?: number; // Current Best Offer auto-accept price in cents
+  bestOfferEnabled?: boolean; // Is Best Offer currently enabled?
+  ebayFullTitle?: string; // eBay full title for fallback
+  lastOfferSent?: Date; // Last time offer was sent to this item
+  canSendOffer?: boolean; // Can send offer (not sent recently)
 }
 
-interface MarketplaceCredential {
-  marketplace: string;
-  last_validated_at?: string;
-  expires_at?: string;
-  email?: string;
-  cookies_encrypted?: string;
-}
-
-interface ExtensionMarketplaceStatus {
-  lastSync: number | null;
-  lastAttempt: number | null;
-  lastError: string | null;
-  cookieCount: number;
-  lastSource: string | null;
-}
-
-interface ExtensionStatusPayload {
+interface OfferLog {
+  id?: string;
+  timestamp: Date;
+  itemId: string;
+  itemName: string;
+  itemImage?: string;
+  originalPrice?: number; // In cents
+  offerPrice: number; // In cents
+  discount?: number;
+  recipientCount?: number;
+  watchersReached?: number;
+  discountPercent?: number;
   success: boolean;
-  extensionId: string;
-  version?: string;
-  isAuthenticated: boolean;
-  marketplaces: Record<string, ExtensionMarketplaceStatus>;
-  timestamp?: number;
   error?: string;
+  errorMessage?: string;
+  // eBay-specific fields
+  buyerUserId?: string;
+  buyerMessage?: string;
+  expirationTime?: string;
+  status?: string;
 }
 
-const marketplaceData = {
-  ebay: {
-    name: 'eBay',
-    url: 'https://www.ebay.com/sh/lst/active',
-    color: 'from-yellow-500 to-red-500',
-    bgColor: 'bg-yellow-500/10',
-    borderColor: 'border-yellow-500/30',
-    textColor: 'text-yellow-400',
-    icon: '🏷️',
-    description: 'Online auction and shopping',
-  },
-  poshmark: {
-    name: 'Poshmark',
-    url: 'https://poshmark.com/closet',
-    color: 'from-pink-500 to-purple-500',
-    bgColor: 'bg-pink-500/10',
-    borderColor: 'border-pink-500/30',
-    textColor: 'text-pink-400',
-    icon: '👗',
-    description: 'Social marketplace for fashion',
-  },
-  depop: {
-    name: 'Depop',
-    url: 'https://www.depop.com',
-    color: 'from-red-500 to-orange-500',
-    bgColor: 'bg-red-500/10',
-    borderColor: 'border-red-500/30',
-    textColor: 'text-red-400',
-    icon: '🛍️',
-    description: 'Fashion marketplace community',
-  }
+const formatCurrency = (cents: number): string => {
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+  }).format(cents / 100);
 };
 
-export const MarketplacesPage: React.FC = () => {
-  const [connections, setConnections] = useState<MarketplaceConnection[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [extensionId, setExtensionId] = useState('');
-  const [extensionStatus, setExtensionStatus] = useState<ExtensionStatusPayload | null>(null);
-  const [extensionError, setExtensionError] = useState<string | null>(null);
-  const [syncing, setSyncing] = useState<string | null>(null);
-  const [importing, setImporting] = useState<string | null>(null);
-  const [loginWindows, setLoginWindows] = useState<Record<string, { window: Window | null, toastId: string | number }>>({});
-
-  // Diagnostics State
-  const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
-  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
-  const [diagnosticsReport, setDiagnosticsReport] = useState(null);
-
-  const fetchExtensionStatus = useCallback(() => {
-    if (!extensionId) return;
-    if (!(window as any).chrome || !(window as any).chrome.runtime) return;
-
-    (window as any).chrome.runtime.sendMessage(
-      extensionId,
-      { type: 'GET_STATUS' },
-      (response: ExtensionStatusPayload) => {
-        const runtime = (window as any).chrome?.runtime;
-        if (runtime?.lastError) {
-          const errorMsg = runtime.lastError.message;
-          
-          if (errorMsg.includes('Receiving end does not exist') || errorMsg.includes('Could not establish connection')) {
-            console.warn('[MarketplacesPage] Extension disconnected, clearing stored ID');
-            setExtensionId('');
-            setExtensionError('Extension disconnected');
-          setExtensionStatus(null);
-            localStorage.removeItem('extension_id');
-          } else {
-            setExtensionError(errorMsg);
-            setExtensionStatus(null);
-          }
-          return;
-        }
-        if (!response || response.success === false) {
-          setExtensionError(response?.error || 'Extension returned an error');
-          setExtensionStatus(null);
-          return;
-        }
-        setExtensionStatus(response);
-        setExtensionError(null);
-      }
-    );
-  }, [extensionId]);
+export default function MarketplacesPage() {
+  const { isConnected, isLoading: authLoading } = useEbayAuth();
+  const { user } = useAuthStore();
+  const [items, setItems] = useState<ItemWithEngagement[]>([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [discountPercent, setDiscountPercent] = useState(10);
+  const [isBulkLoading, setIsBulkLoading] = useState(false);
+  const [activeTab, setActiveTab] = useState<'send' | 'logs'>('send');
+  const [offerLogs, setOfferLogs] = useState<OfferLog[]>([]);
+  const [logsLoading, setLogsLoading] = useState(false);
 
   useEffect(() => {
-    const storedId = localStorage.getItem('extension_id');
-    if (storedId) {
-      setExtensionId(storedId);
+    if (isConnected && user) {
+      loadItemsWithBuyers();
+      loadOfferLogs();
     }
-    loadConnections();
-  }, []);
+  }, [isConnected, user]);
 
-  useEffect(() => {
-    let contextLostShown = false;
-    let hasConnected = false;
+  const loadOfferLogs = async () => {
+    if (!user) return;
 
-    const handleMessage = async (event: MessageEvent) => {
-      if (event.source !== window) return;
-      
-      console.log('[MarketplacesPage] Received message:', event.data.type);
-      
-      // Handle extension context lost (only once)
-      if (event.data.type === 'CLOSET_EXTENSION_CONTEXT_LOST') {
-        if (contextLostShown) return;
-        contextLostShown = true;
-        
-        console.error('[MarketplacesPage] Extension context lost:', event.data.reason);
-        setExtensionId('');
-        setExtensionError('Extension context lost');
-        setExtensionStatus(null);
-        localStorage.removeItem('extension_id');
-        
-        toast.error('Extension Disconnected', {
-          description: 'Refresh page to reconnect',
-          duration: 10000,
-          action: {
-            label: 'Refresh',
-            onClick: () => window.location.reload()
-          }
-        });
+    setLogsLoading(true);
+    try {
+      // Get all eBay items for this user to get item IDs
+      const itemsRef = collection(db, 'Item');
+      const itemsQuery = query(
+        itemsRef,
+        where('user_uuid', '==', user.id),
+        where('ebayListingId', '!=', null)
+      );
+      const itemsSnapshot = await getDocs(itemsQuery);
+
+      const ebayItemIds = itemsSnapshot.docs
+        .map(doc => {
+          const data = doc.data();
+          return data.ebayListingId || data.ebayItemId;
+        })
+        .filter(id => id) as string[];
+
+      if (ebayItemIds.length === 0) {
+        setOfferLogs([]);
+        toast.info('No eBay items found');
         return;
       }
 
-      // Handle extension errors
-      if (event.data.type === 'CLOSET_EXTENSION_ERROR') {
-        console.error('[MarketplacesPage] Extension error:', event.data.error);
-        return;
-      }
+      // Get actual buyer offers from eBay
+      const result = await ebayService.getBuyerOffers(ebayItemIds);
 
-      // Handle login success
-      if (event.data.type === 'CLOSET_LOGIN_SUCCESS') {
-        console.log('[MarketplacesPage] Extension authenticated successfully');
-        toast.success('Extension authenticated!', { duration: 2000 });
-        return;
-      }
+      // Transform eBay offers to OfferLog format
+      const logs: OfferLog[] = result.offers.map((offer: any) => ({
+        id: offer.offerId,
+        timestamp: offer.expirationTime ? new Date(offer.expirationTime) : new Date(),
+        itemId: offer.itemId,
+        itemName: offer.itemTitle || 'eBay Item',
+        itemImage: undefined,
+        originalPrice: 0, // We don't have the original price from GetBestOffers
+        offerPrice: Math.round(offer.price * 100), // Convert to cents
+        discount: 0, // Calculate if needed
+        recipientCount: 1,
+        success: offer.status === 'Active',
+        error: offer.status !== 'Active' ? offer.status : undefined,
+        buyerUserId: offer.buyerUserId,
+        buyerMessage: offer.buyerMessage,
+        expirationTime: offer.expirationTime,
+        status: offer.status
+      }));
 
-      // Handle extension ID announcement
-      if (event.data.type === 'CLOSET_EXTENSION_ID' && event.data.extensionId) {
-        const id = event.data.extensionId as string;
-        const storedId = localStorage.getItem('extension_id');
-        
-        console.log('[MarketplacesPage] Extension ID received:', id);
-        console.log('[MarketplacesPage] Stored ID:', storedId);
-        console.log('[MarketplacesPage] Has connected:', hasConnected);
-        
-        // Only process once per page load
-        if (hasConnected) {
-          console.log('[MarketplacesPage] Already connected, ignoring');
-          return;
-        }
-        
-        // Skip if we already have this ID stored
-        if (storedId === id) {
-          console.log('[MarketplacesPage] Same ID, sending READY');
-          window.postMessage({ type: 'CLOSET_READY' }, '*');
-          hasConnected = true;
-          return;
-        }
-        
-        hasConnected = true;
-        setExtensionId(id);
-            localStorage.setItem('extension_id', id);
-        console.log('[MarketplacesPage] Extension connected, sending READY');
-        toast.success('Extension connected!', { duration: 2000 });
-            window.postMessage({ type: 'CLOSET_READY' }, '*');
-        
-        // Auto-authenticate with delay
-        setTimeout(async () => {
-          const { data: { session } } = await database.auth.getSession();
-          if (session?.access_token && session?.user) {
-            console.log('[MarketplacesPage] Auto-authenticating extension...');
-            window.postMessage({
-              type: 'LOGIN_EXTENSION',
-              token: session.access_token,
-              user: session.user
-            }, '*');
-          }
-        }, 1000);
-      }
-    };
-    window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
-  }, []);
-
-  useEffect(() => {
-    if (!extensionId) {
-      console.log('[MarketplacesPage] Extension not connected, starting ping interval');
-      let pingCount = 0;
-      const interval = setInterval(() => {
-        pingCount++;
-        if (pingCount > 30) { // Stop after 60 seconds
-          console.log('[MarketplacesPage] Stopped pinging after 60 seconds');
-          clearInterval(interval);
-          return;
-        }
-        window.postMessage({ type: 'CLOSET_PING_EXTENSION' }, '*');
-      }, 2000);
-      return () => clearInterval(interval);
-    } else {
-      console.log('[MarketplacesPage] Extension connected, fetching status');
-      // Fetch status once when extension connects
-    fetchExtensionStatus();
+      setOfferLogs(logs);
+      toast.success(`Loaded ${logs.length} active buyer offer(s) from eBay`);
+    } catch (error: any) {
+      console.error('Failed to load buyer offers from eBay:', error);
+      toast.error('Failed to load buyer offers');
+    } finally {
+      setLogsLoading(false);
     }
-  }, [extensionId, fetchExtensionStatus]);
-
-  const handleExtensionIdChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const newValue = e.target.value.trim();
-    setExtensionId(newValue);
-    localStorage.setItem('extension_id', newValue);
-    setTimeout(() => fetchExtensionStatus(), 200);
   };
 
-  const loadConnections = async () => {
-    let session = null;
-    let credentials: MarketplaceCredential[] = [];
+  const loadItemsWithBuyers = async () => {
+    if (!user) return;
 
+    setIsLoading(true);
     try {
-      const sessionResult = await database.auth.getSession();
-      session = sessionResult.data.session;
+      // Step 1: Fetch all eBay items from Firestore
+      const itemsRef = collection(db, 'Item');
+      const q = query(itemsRef, where('user_uuid', '==', user.id));
+      const snapshot = await getDocs(q);
+      const fetchedItems = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Item));
 
-      if (session) {
-        const result = await (database
-          .from('user_marketplace_credentials')
-          .select('marketplace, last_validated_at, expires_at, email, cookies_encrypted')
-          .eq('user_uuid', session.user.id) as any);
-        const { data, error } = result;
+      const ebayItems = fetchedItems.filter(item => item.ebayListingId || item.ebayItemId);
 
-        if (error) {
-           if (error.message.includes('does not exist')) {
-             console.error('Table missing:', error);
-             // Fallback: just assume empty if table doesn't exist yet
-             credentials = [];
-           } else {
-             throw error;
-           }
-        } else {
-          credentials = data as MarketplaceCredential[] || [];
-        }
+      if (ebayItems.length === 0) {
+        setItems([]);
+        toast.info('No eBay items found. Import eBay items first.');
+        setIsLoading(false);
+        return;
       }
-    } catch (error: any) {
-      console.error('Error loading connections:', error);
-      toast.error('Failed to load marketplace connections');
-    } finally {
-      const allMarketplaces: MarketplaceConnection[] = ['ebay', 'poshmark', 'depop'].map(mp => {
-        const cred = credentials.find(c => c.marketplace === mp);
-        const now = new Date();
-        const expiresAt = cred?.expires_at ? new Date(cred.expires_at) : null;
-        const isExpired = expiresAt ? now > expiresAt : false;
 
+      toast.info(`🚀 Loading buyer data for ${ebayItems.length} items...`);
+
+      // Step 2: Get all item IDs and fetch watcher counts
+      const itemIds = ebayItems
+        .map(item => item.ebayListingId || item.ebayItemId)
+        .filter(id => id) as string[];
+
+      if (itemIds.length === 0) {
+        toast.error('No valid eBay item IDs found');
+        setIsLoading(false);
+        return;
+      }
+
+      // Step 2a: Check for recent offers (last 24 hours) to prevent duplicates
+      const twentyFourHoursAgo = new Date();
+      twentyFourHoursAgo.setHours(twentyFourHoursAgo.getHours() - 24);
+
+      const recentOffersRef = collection(db, 'OfferLog');
+      const recentOffersQuery = query(
+        recentOffersRef,
+        where('user_uuid', '==', user.id),
+        where('timestamp', '>=', Timestamp.fromDate(twentyFourHoursAgo)),
+        where('success', '==', true)
+      );
+      const recentOffersSnapshot = await getDocs(recentOffersQuery);
+
+      // Map item IDs to their last offer timestamp
+      const recentOffersMap = new Map<string, Date>();
+      recentOffersSnapshot.docs.forEach(doc => {
+        const data = doc.data();
+        const itemId = data.itemId;
+        const timestamp = data.timestamp?.toDate();
+        if (itemId && timestamp) {
+          const existing = recentOffersMap.get(itemId);
+          if (!existing || timestamp > existing) {
+            recentOffersMap.set(itemId, timestamp);
+          }
+        }
+      });
+
+      // BULK LOAD - 10x FASTER!
+      const result = await ebayService.getBulkWatchers(itemIds);
+
+      // Step 3: Map results back to items
+      const resultMap = new Map(result.results.map((r: any) => [r.itemId, r]));
+
+      const updatedItems = ebayItems.map(item => {
+        const itemId = item.ebayListingId || item.ebayItemId;
+        const data = itemId ? resultMap.get(itemId) : null;
+        const lastOfferSent = itemId ? recentOffersMap.get(itemId) : undefined;
+        const canSendOffer = !lastOfferSent; // Can only send if no offer in last 24 hours
+
+        if (data && typeof data === 'object') {
+          const ebayData = data as any;
+          return {
+            ...item,
+            watchCount: ebayData.watchCount || 0,
+            suggestedDiscount: ebayData.suggestedDiscount || 10,
+            liveCurrentPrice: ebayData.currentPrice ? Math.round(ebayData.currentPrice * 100) : item.sellingPrice,
+            currentOfferPrice: ebayData.currentOfferPrice != null ? Math.round(ebayData.currentOfferPrice * 100) : undefined,
+            bestOfferEnabled: ebayData.bestOfferEnabled || false,
+            lastOfferSent,
+            canSendOffer,
+            isSelected: false,
+          };
+        }
         return {
-          marketplace: mp as any,
-          connected: !!cred && !!cred.cookies_encrypted && !isExpired,
-          lastValidated: cred?.last_validated_at,
-          expiresAt: cred?.expires_at,
-          email: cred?.email,
-          cookieCount: safeCookieCount(cred?.cookies_encrypted),
+          ...item,
+          watchCount: 0,
+          suggestedDiscount: 10,
+          liveCurrentPrice: item.sellingPrice,
+          currentOfferPrice: undefined,
+          bestOfferEnabled: false,
+          lastOfferSent,
+          canSendOffer,
+          isSelected: false
         };
       });
 
-      setConnections(allMarketplaces);
-      setLoading(false);
+      // Step 4: Show ALL eBay items (Best Offer works even without watchers!)
+      setItems(updatedItems);
+
+      const itemsWithWatchers = updatedItems.filter(i => (i.watchCount || 0) > 0).length;
+      toast.success(`✅ Loaded ${updatedItems.length} items (${itemsWithWatchers} have watchers, ${result.totalWatchers} total watchers)`);
+    } catch (error: any) {
+      console.error('Failed to load items with buyers:', error);
+      toast.error(error.message || 'Failed to load items with buyers');
+    } finally {
+      setIsLoading(false);
     }
   };
 
-  const handleSyncCookies = async (marketplace: string, existingToastId?: string | number) => {
-    if (!extensionId) {
-      toast.error('Please enter your Extension ID first');
+  const toggleSelectAll = () => {
+    const allSelected = items.every(i => i.isSelected);
+    setItems(items.map(item => ({ ...item, isSelected: !allSelected })));
+  };
+
+  const toggleItem = (itemId: string) => {
+    setItems(items.map(item =>
+      item.id === itemId ? { ...item, isSelected: !item.isSelected } : item
+    ));
+  };
+
+  const getOfferPrice = (item: ItemWithEngagement): number => {
+    // Priority: 1. Custom price, 2. Current offer price, 3. Calculate from discount
+    if (item.customOfferPrice && item.customOfferPrice > 0) {
+      return item.customOfferPrice / 100; // Convert cents to dollars
+    }
+    if (item.currentOfferPrice && item.currentOfferPrice > 0) {
+      return item.currentOfferPrice / 100; // Use existing Best Offer price
+    }
+    const discountToUse = item.suggestedDiscount || discountPercent;
+    const priceToUse = item.liveCurrentPrice || item.sellingPrice; // Use LIVE eBay price
+    return (priceToUse / 100) * (1 - discountToUse / 100);
+  };
+
+  const sendOffersToWatchers = async () => {
+    const selectedItems = items.filter(i => i.isSelected);
+
+    if (selectedItems.length === 0) {
+      toast.error('Please select at least one item');
       return;
     }
 
-    setSyncing(marketplace);
-    const toastId = existingToastId || toast.loading(`Connecting to extension for ${marketplaceData[marketplace as keyof typeof marketplaceData].name}...`);
+    // Check if any selected items have watchers AND can send offers (not sent recently)
+    const itemsWithWatchers = selectedItems.filter(i => (i.watchCount || 0) > 0 && i.canSendOffer);
 
-    const timeoutId = setTimeout(() => {
-      setSyncing((current) => {
-        if (current === marketplace) {
-          toast.error('Extension timed out', {
-            id: toastId,
-            description: 'The extension is installed but not responding. Try reloading the page.'
-          });
-          return null;
-        }
-        return current;
-      });
-    }, 5000);
+    if (itemsWithWatchers.length === 0) {
+      const hasWatchersButCantSend = selectedItems.some(i => (i.watchCount || 0) > 0 && !i.canSendOffer);
+      if (hasWatchersButCantSend) {
+        toast.error('Selected items already received offers in the last 24 hours. Cannot send duplicate offers.');
+      } else {
+        toast.error('None of the selected items have watchers! Offers can only be sent to watchers.');
+      }
+      return;
+    }
+
+    const selectedWatchers = itemsWithWatchers.reduce((sum, i) => sum + (i.watchCount || 0), 0);
+
+    setIsBulkLoading(true);
+    toast.info(`📧 Sending promotional offers directly to ${selectedWatchers} watchers...`);
 
     try {
-      if (!(window as any).chrome || !(window as any).chrome.runtime) {
-        clearTimeout(timeoutId);
-        throw new Error('Chrome runtime not found. Are you in Chrome?');
-      }
+      // Prepare items for sending to watchers
+      const bulkItems = itemsWithWatchers
+        .map(item => ({
+          itemId: item.ebayListingId || item.ebayItemId,
+          offerPrice: getOfferPrice(item),
+          message: undefined // Uses default message
+        }))
+        .filter(item => item.itemId) as Array<{itemId: string, offerPrice: number, message?: string}>;
 
-      (window as any).chrome.runtime.sendMessage(
-        extensionId,
-        { type: 'SYNC_MARKETPLACE', marketplace },
-        async (response: any) => {
-          clearTimeout(timeoutId);
-          
-          const runtime = (window as any).chrome.runtime;
-          if (runtime.lastError) {
-            const errorMsg = runtime.lastError.message;
-            console.error('Extension Error:', errorMsg);
-            
-            if (errorMsg.includes('Receiving end does not exist') || errorMsg.includes('Could not establish connection')) {
-              toast.error('Extension Disconnected', {
-                id: toastId,
-                description: 'Extension was reloaded. Please refresh this page.',
-                duration: 10000,
-                action: {
-                  label: 'Refresh Page',
-                  onClick: () => window.location.reload()
-                }
-              });
-              setExtensionId('');
-              localStorage.removeItem('extension_id');
-            } else {
-            toast.error('Connection Failed', {
-              id: toastId,
-                description: `Chrome says: ${errorMsg}`
-            });
-            }
-            setSyncing(null);
-            return;
-          }
+      // Send promotional offers to watchers
+      const result = await ebayService.sendOffersToWatchers(bulkItems);
 
-          if (response && response.success) {
-            // Extension now handles saving directly to backend
-            toast.success(
-              `✅ Connected ${marketplaceData[marketplace as keyof typeof marketplaceData].name}! (${response.cookieCount ?? 0} cookies saved)`,
-              { id: toastId }
-            );
-            loadConnections();
-            fetchExtensionStatus();
-          } else {
-            toast.error('Sync failed', { 
-              id: toastId, 
-              description: response?.error || 'No cookies found. Please visit the marketplace first.' 
-            });
-            fetchExtensionStatus();
-          }
-          setSyncing(null);
+      // Save logs to Firestore
+      const logsRef = collection(db, 'OfferLog');
+      const logPromises = itemsWithWatchers.map(async (item) => {
+        const itemResult = result.results?.find((r: any) => r.itemId === (item.ebayListingId || item.ebayItemId));
+        const offerPrice = getOfferPrice(item);
+        const originalPrice = item.liveCurrentPrice || item.sellingPrice;
+
+        const logData: any = {
+          user_uuid: user!.id,
+          timestamp: Timestamp.now(),
+          itemId: item.ebayListingId || item.ebayItemId || '',
+          itemName: item.name || item.ebayFullTitle || `Item ${item.ebayListingId || item.ebayItemId || item.id}`,
+          itemImage: item.imageUrl || '',
+          originalPrice: originalPrice,
+          offerPrice: Math.round(offerPrice * 100),
+          watchersReached: itemResult?.watchersReached || item.watchCount || 0,
+          discountPercent: Math.round(((originalPrice - offerPrice * 100) / originalPrice) * 100),
+          success: itemResult?.success || false,
+        };
+
+        // Only add errorMessage if it exists
+        if (itemResult?.error) {
+          logData.errorMessage = itemResult.error;
         }
+
+        return addDoc(logsRef, logData);
+      });
+
+      await Promise.all(logPromises);
+      await loadOfferLogs(); // Refresh logs
+
+      setIsBulkLoading(false);
+
+      toast.success(
+        `🎉 OFFERS SENT! Promotional offers delivered to ${result.totalWatchersReached} buyers!\n` +
+        `✅ ${result.successCount} items\n` +
+        (result.failCount > 0 ? `❌ ${result.failCount} failed` : ''),
+        { duration: 8000 }
       );
     } catch (error: any) {
-      console.error('Sync Error:', error);
-      toast.error('Sync error', { id: toastId, description: error.message });
-      setSyncing(null);
-      fetchExtensionStatus();
+      console.error('Failed to send offers to watchers:', error);
+      toast.error(error.message || 'Failed to send offers to watchers');
+      setIsBulkLoading(false);
     }
   };
 
-  const handleImportFromMarketplace = async (marketplace: string) => {
-    if (marketplace !== 'ebay') {
-      toast.info('Import currently only supported for eBay');
+  const enableBestOffer = async () => {
+    const selectedItems = items.filter(i => i.isSelected);
+
+    if (selectedItems.length === 0) {
+      toast.error('Please select at least one item');
       return;
     }
 
-    if (!extensionId) {
-      toast.error('Extension not connected');
-      return;
-    }
-
-    setImporting(marketplace);
-    const toastId = toast.loading(`Importing items from ${marketplaceData[marketplace as keyof typeof marketplaceData].name}...`);
+    setIsBulkLoading(true);
+    toast.info(`🔧 Enabling Best Offer on ${selectedItems.length} items...`);
 
     try {
-      const { data: { session } } = await database.auth.getSession();
-      if (!session) throw new Error('No session found');
+      // Prepare items for bulk sending with custom prices
+      const bulkItems = selectedItems
+        .map(item => ({
+          itemId: item.ebayListingId || item.ebayItemId,
+          offerPrice: getOfferPrice(item),
+          originalPrice: (item.liveCurrentPrice || item.sellingPrice) / 100
+        }))
+        .filter(item => item.itemId) as Array<{itemId: string, offerPrice: number, originalPrice: number}>;
 
-      toast.loading('Waiting for extension to fetch items...', { id: toastId });
-      
-      const items = await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('Extension timed out')), 15000);
-        
-        (window as any).chrome.runtime.sendMessage(
-          extensionId,
-          { type: 'IMPORT_MARKETPLACE', marketplace },
-          (response: any) => {
-            clearTimeout(timeout);
-            const err = (window as any).chrome.runtime.lastError;
-            if (err) {
-              const errorMsg = err.message;
-              if (errorMsg.includes('Receiving end does not exist') || errorMsg.includes('Could not establish connection')) {
-                return reject(new Error('Extension disconnected. Please refresh this page.'));
-              }
-              return reject(new Error(errorMsg));
-            }
-            if (!response) return reject(new Error('No response from extension'));
-            if (!response.success) return reject(new Error(response.error || 'Import failed'));
-            
-            resolve(response.items || []);
-          }
-        );
-      });
+      // Enable Best Offer with custom auto-accept prices
+      const result = await ebayService.sendBulkOffersWithPrices(bulkItems);
 
-      if (!Array.isArray(items) || items.length === 0) {
-        throw new Error('No items found. Please check your active listings tab.');
-      }
+      // Save logs to Firestore
+      const logsRef = collection(db, 'OfferLog');
+      const logPromises = selectedItems.map(async (item) => {
+        const itemResult = result.results?.find((r: any) => r.itemId === (item.ebayListingId || item.ebayItemId));
+        const offerPrice = getOfferPrice(item);
+        const originalPrice = item.liveCurrentPrice || item.sellingPrice;
 
-      toast.loading(`Saving ${items.length} items...`, { id: toastId });
+        const logData: any = {
+          user_uuid: user!.id,
+          timestamp: Timestamp.now(),
+          itemId: item.ebayListingId || item.ebayItemId || '',
+          itemName: item.name || item.ebayFullTitle || `Item ${item.ebayListingId || item.ebayItemId || item.id}`,
+          itemImage: item.imageUrl || '',
+          originalPrice: originalPrice,
+          offerPrice: Math.round(offerPrice * 100),
+          watchersReached: 0, // Best Offer doesn't send to anyone
+          discountPercent: Math.round(((originalPrice - offerPrice * 100) / originalPrice) * 100),
+          success: itemResult?.success || false,
+        };
 
-      const response = await fetch('http://localhost:3001/api/ebay/import', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${session.access_token}`,
-        },
-        body: JSON.stringify({ items }),
-      });
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(result.error || 'Failed to save imported items');
-      }
-
-      toast.success(`Successfully imported ${result.count} items!`, { id: toastId });
-      
-    } catch (error: any) {
-      console.error('Import Error:', error);
-      toast.error('Import failed', { 
-        id: toastId, 
-        description: error.message,
-        duration: 5000 
-      });
-    } finally {
-      setImporting(null);
-    }
-  };
-
-  const handleRefresh = async () => {
-    setRefreshing(true);
-    await loadConnections();
-    fetchExtensionStatus();
-    setRefreshing(false);
-    toast.success('Connections refreshed');
-  };
-
-  const handleDisconnect = async (marketplace: string) => {
-    try {
-      const { data: { session } } = await database.auth.getSession();
-      if (!session) return;
-
-      const result = await (database
-        .from('user_marketplace_credentials')
-        .delete()
-        .eq('user_uuid', session.user.id)
-        .eq('marketplace', marketplace) as any);
-      const { error } = result;
-
-      if (error) throw error;
-
-      toast.success(`Disconnected from ${marketplaceData[marketplace as keyof typeof marketplaceData].name}`);
-      await loadConnections();
-    } catch (error: any) {
-      toast.error(error.message || 'Failed to disconnect');
-    }
-  };
-
-  const openMarketplace = (url: string) => {
-    window.open(url, '_blank', 'noopener,noreferrer');
-  };
-
-  const handleLoginAndSync = async (marketplace: string) => {
-    if (!extensionId) {
-      toast.error('Extension not detected', {
-        description: 'Please install and enable the extension first.'
-      });
-      return;
-    }
-
-    const info = marketplaceData[marketplace as keyof typeof marketplaceData];
-    const toastId = toast.loading(`Opening ${info.name}...`, {
-      description: 'Log in, then we\'ll capture your session automatically.'
-    });
-
-    // Open the marketplace in a new window
-    const loginWindow = window.open(info.url, '_blank', 'width=1200,height=800,noopener,noreferrer');
-
-    // Store the window reference
-    setLoginWindows(prev => ({
-      ...prev,
-      [marketplace]: { window: loginWindow, toastId }
-    }));
-
-    // Wait 3 seconds for the user to start logging in
-    setTimeout(() => {
-      toast.loading(`Waiting for you to log in to ${info.name}...`, {
-        id: toastId,
-        description: 'Click "Capture Cookies" when you\'re logged in.'
-      });
-    }, 2000);
-
-    // Auto-sync after 8 seconds (giving time for login)
-    setTimeout(async () => {
-      const currentWindow = loginWindows[marketplace]?.window;
-      if (!currentWindow || currentWindow.closed) {
-        toast.error('Login window was closed', {
-          id: toastId,
-          description: 'Please try again and keep the window open.'
-        });
-        setLoginWindows(prev => {
-          const next = { ...prev };
-          delete next[marketplace];
-          return next;
-        });
-        return;
-      }
-
-      // Trigger the sync
-      toast.loading(`Capturing cookies from ${info.name}...`, {
-        id: toastId
-      });
-      
-      await handleSyncCookies(marketplace, toastId);
-      
-      // Clean up
-      setLoginWindows(prev => {
-        const next = { ...prev };
-        delete next[marketplace];
-        return next;
-      });
-    }, 8000);
-  };
-
-  const handleCaptureNow = async (marketplace: string, event?: React.MouseEvent) => {
-    // Prevent any default button behavior
-    if (event) {
-      event.preventDefault();
-      event.stopPropagation();
-    }
-
-    const loginWindow = loginWindows[marketplace];
-    if (!loginWindow) return;
-
-    const info = marketplaceData[marketplace as keyof typeof marketplaceData];
-    const toastId = loginWindow.toastId;
-
-    toast.loading(`Capturing cookies from ${info.name}...`, {
-      id: toastId
-    });
-
-    await handleSyncCookies(marketplace, toastId);
-
-    setLoginWindows(prev => {
-      const next = { ...prev };
-      delete next[marketplace];
-      return next;
-    });
-  };
-
-  const handleDownloadExtension = () => {
-    const link = document.createElement('a');
-    link.href = '/extension.zip';
-    link.download = 'VirtualCloset-Extension.zip';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    
-    toast.success('Downloading extension...', {
-      description: 'Unzip this folder to install in Chrome',
-    });
-  };
-
-  const handlePingExtension = () => {
-    if (!extensionId) {
-      toast.error('Extension ID not detected yet');
-      return;
-    }
-    if (!(window as any).chrome || !(window as any).chrome.runtime) {
-      toast.error('Chrome runtime unavailable');
-      return;
-    }
-
-    const toastId = toast.loading('Pinging extension...');
-    
-    const timeoutId = setTimeout(() => {
-      toast.error('Ping timed out', {
-        id: toastId,
-        description: 'Extension not responding. Try refreshing the page.'
-      });
-    }, 3000);
-
-    (window as any).chrome.runtime.sendMessage(
-      extensionId,
-      { type: 'PING' },
-      (response: any) => {
-        clearTimeout(timeoutId);
-        const runtime = (window as any).chrome?.runtime;
-        if (runtime?.lastError) {
-          const errorMsg = runtime.lastError.message;
-          console.error('[Ping] Extension error:', errorMsg);
-          
-          if (errorMsg.includes('Receiving end does not exist') || errorMsg.includes('Could not establish connection')) {
-            toast.error('Extension Disconnected', {
-              id: toastId,
-              description: 'Please refresh this page to reconnect.',
-              action: {
-                label: 'Refresh',
-                onClick: () => window.location.reload()
-              }
-            });
-            setExtensionId('');
-            localStorage.removeItem('extension_id');
-          } else {
-            toast.error(`Ping failed: ${errorMsg}`, { id: toastId });
-          }
-          setExtensionError(errorMsg);
-          return;
+        // Only add errorMessage if it exists
+        if (itemResult?.error) {
+          logData.errorMessage = itemResult.error;
         }
-        if (response?.success) {
-          toast.success(`Extension online (version ${response.version || 'unknown'})`, { id: toastId });
-          setExtensionStatus(response);
-          setExtensionError(null);
-        } else {
-          toast.error('Extension responded with an error', { id: toastId });
-        }
-      }
-    );
-  };
 
-  const handleRunDiagnostics = () => {
-    if (!extensionId) {
-      toast.error('Extension not detected', {
-        description: 'The extension ID is not available. Please refresh the page or install the extension.',
-        duration: 5000
+        return addDoc(logsRef, logData);
       });
-      return;
-    }
 
-    if (!(window as any).chrome || !(window as any).chrome.runtime) {
-      toast.error('Chrome runtime not available', {
-        description: 'Are you running this in Chrome?',
-        duration: 5000
-      });
-      return;
-    }
-    
-    setDiagnosticsLoading(true);
-    setDiagnosticsReport(null);
+      await Promise.all(logPromises);
+      await loadOfferLogs(); // Refresh logs
 
-    // Add timeout to prevent infinite loading
-    const timeoutId = setTimeout(() => {
-      setDiagnosticsLoading(false);
-      toast.error('Diagnostics timed out', {
-        description: 'Extension did not respond. Try refreshing the page.',
-        duration: 5000
-      });
-    }, 5000);
+      setIsBulkLoading(false);
 
-    try {
-    (window as any).chrome.runtime.sendMessage(
-      extensionId,
-      { type: 'DIAGNOSE_CONNECTION' },
-      (response: any) => {
-          clearTimeout(timeoutId);
-         setDiagnosticsLoading(false);
-          
-         const runtime = (window as any).chrome?.runtime;
-         if (runtime?.lastError) {
-            const errorMsg = runtime.lastError.message;
-            console.error('[Diagnostics] Extension error:', errorMsg);
-            
-            if (errorMsg.includes('Receiving end does not exist') || errorMsg.includes('Could not establish connection')) {
-              toast.error('Extension Not Connected', {
-                description: 'The extension was reloaded or disconnected. Please refresh this page.',
-                duration: 10000,
-                action: {
-                  label: 'Refresh Page',
-                  onClick: () => window.location.reload()
-                }
-              });
-              // Clear the stored extension ID since it's stale
-              setExtensionId('');
-              localStorage.removeItem('extension_id');
-            } else {
-              toast.error('Diagnostics failed: ' + errorMsg, { duration: 5000 });
-            }
-           return;
-         }
-          
-         if (response) {
-           setDiagnosticsReport(response);
-            setIsDiagnosticsOpen(true);
-          } else {
-            toast.error('No response from extension', {
-              description: 'Try refreshing the page.',
-              duration: 5000
-            });
-         }
-      }
-    );
+      toast.success(
+        `🎉 SUCCESS! Best Offer enabled on ${result.successCount} items!\n` +
+        `Buyers can now make offers (auto-accept at your prices)\n` +
+        (result.failCount > 0 ? `❌ ${result.failCount} failed` : ''),
+        { duration: 8000 }
+      );
     } catch (error: any) {
-      clearTimeout(timeoutId);
-      setDiagnosticsLoading(false);
-      console.error('[Diagnostics] Exception:', error);
-      toast.error('Failed to run diagnostics: ' + error.message);
+      console.error('Failed to enable Best Offer:', error);
+      toast.error(error.message || 'Failed to enable Best Offer');
+      setIsBulkLoading(false);
     }
   };
 
-  const formatTimeAgo = (dateString?: string) => {
-    if (!dateString) return 'Never';
-    const date = new Date(dateString);
-    const now = new Date();
-    const seconds = Math.floor((now.getTime() - date.getTime()) / 1000);
-    
-    if (seconds < 60) return 'Just now';
-    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
-    if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
-    if (seconds < 2592000) return `${Math.floor(seconds / 86400)}d ago`;
-    return `${Math.floor(seconds / 2592000)}mo ago`;
-  };
+  const selectedCount = items.filter(i => i.isSelected).length;
+  const selectedWatchers = items
+    .filter(i => i.isSelected)
+    .reduce((sum, i) => sum + (i.watchCount || 0), 0);
 
-  const formatExpiresIn = (dateString?: string) => {
-    if (!dateString) return 'Unknown';
-    const date = new Date(dateString);
-    const now = new Date();
-    const seconds = Math.floor((date.getTime() - now.getTime()) / 1000);
-    
-    if (seconds < 0) return 'Expired';
-    if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
-    if (seconds < 86400) return `${Math.floor(seconds / 3600)}h`;
-    return `${Math.floor(seconds / 86400)}d`;
-  };
-
-  const formatTimestamp = (timestamp?: number | null) => {
-    if (!timestamp) return 'Never';
-    const delta = Math.floor((Date.now() - timestamp) / 1000);
-    if (delta < 60) return 'Just now';
-    if (delta < 3600) return `${Math.floor(delta / 60)}m ago`;
-    if (delta < 86400) return `${Math.floor(delta / 3600)}h ago`;
-    return `${Math.floor(delta / 86400)}d ago`;
-  };
-
-  const safeCookieCount = (payload?: string) => {
-    if (!payload) return 0;
-    try {
-      const parsed = JSON.parse(payload);
-      return Array.isArray(parsed) ? parsed.length : 0;
-    } catch {
-      return 0;
-    }
-  };
-
-  if (loading) {
+  if (!isConnected && !authLoading) {
     return (
-      <div className="flex items-center justify-center h-full">
-        <RefreshCw className="h-8 w-8 animate-spin text-purple-400" />
+      <div className="min-h-screen bg-gray-900 p-8">
+        <div className="max-w-7xl mx-auto">
+          <Card className="bg-gray-800 border-gray-700">
+            <CardContent className="p-12 text-center">
+              <Package className="h-16 w-16 text-gray-400 mx-auto mb-4" />
+              <h2 className="text-2xl font-bold text-white mb-2">Connect Your eBay Account</h2>
+              <p className="text-gray-400 mb-6">
+                You need to connect your eBay account to send offers.
+              </p>
+              <Button
+                onClick={() => window.location.href = '/ebay'}
+                className="bg-blue-600 hover:bg-blue-700"
+              >
+                Go to eBay Integration
+              </Button>
+            </CardContent>
+          </Card>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="h-full overflow-y-auto bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900">
-      {/* Header */}
-      <div className="sticky top-0 z-10 bg-gray-900/95 backdrop-blur-sm border-b border-gray-700/50">
-        <div className="p-6">
-          <div className="flex items-center justify-between mb-6">
-            <div>
-              <h1 className="text-3xl font-bold text-white mb-1">🔗 Marketplaces</h1>
-              <p className="text-gray-400 text-sm">Sync your accounts securely via Chrome Extension</p>
-            </div>
-            <div className="flex gap-3">
-              <Button
-                onClick={handleRefresh}
-                variant="secondary"
-                disabled={refreshing}
-                size="sm"
-                className="flex items-center gap-2 bg-gray-800 hover:bg-gray-700 border-gray-600"
+    <div className="min-h-screen bg-gray-900 p-8">
+      <div className="max-w-7xl mx-auto">
+        {/* Header */}
+        <div className="flex items-center justify-between mb-6">
+          <div>
+            <h1 className="text-4xl font-bold text-white mb-2 flex items-center gap-3">
+              <motion.span
+                initial={{ scale: 0 }}
+                animate={{ scale: 1 }}
+                transition={{ type: 'spring', stiffness: 260, damping: 20 }}
               >
-                <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
-                Refresh
-              </Button>
-            </div>
+                📧
+              </motion.span>
+              eBay Offers
+            </h1>
+            <p className="text-gray-400">
+              Send promotional offers to buyers watching your eBay items
+            </p>
           </div>
 
-          {/* Extension Status Bar - Clean Design */}
-          <div className="bg-gray-800/40 rounded-lg border border-gray-700/50 p-4 mb-6">
-            <div className="flex flex-col gap-4">
-              {/* Top Row: Status & Controls */}
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className={`p-2 rounded-full ${extensionId ? 'bg-green-500/10 text-green-400' : 'bg-gray-700/50 text-gray-400'}`}>
-                     <Chrome className="h-5 w-5" />
-                  </div>
-                  <div>
-                    <div className="text-sm font-medium text-white flex items-center gap-2">
-                      Extension Status: 
-                      {extensionId ? (
-                        <span className="text-green-400 flex items-center gap-1">
-                          <CheckCircle className="h-3 w-3" /> Active
-                        </span>
-                      ) : (
-                        <span className="text-gray-400">Not Detected</span>
-                      )}
-                    </div>
-                    {extensionId && (
-                      <div className="text-xs text-gray-500 font-mono mt-0.5">ID: {extensionId}</div>
-                    )}
-                  </div>
+          <div className="flex items-center gap-3">
+            <Button
+              onClick={loadItemsWithBuyers}
+              disabled={isLoading || isBulkLoading}
+              variant="secondary"
+              className="bg-gray-800 border-gray-600 text-white hover:bg-gray-700"
+            >
+              <RefreshCw className={`mr-2 h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
+              Refresh
+            </Button>
+          </div>
+        </div>
+
+        {/* Sub-Tabs */}
+        <div className="flex gap-2 mb-6 border-b border-gray-700">
+          <button
+            type="button"
+            onClick={() => setActiveTab('send')}
+            className={`px-6 py-3 font-medium transition-colors ${
+              activeTab === 'send'
+                ? 'text-blue-400 border-b-2 border-blue-400'
+                : 'text-gray-400 hover:text-gray-300'
+            }`}
+          >
+            <Send className="inline-block mr-2 h-4 w-4" />
+            Send Offers
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('logs')}
+            className={`px-6 py-3 font-medium transition-colors ${
+              activeTab === 'logs'
+                ? 'text-blue-400 border-b-2 border-blue-400'
+                : 'text-gray-400 hover:text-gray-300'
+            }`}
+          >
+            <Clock className="inline-block mr-2 h-4 w-4" />
+            Offer Logs ({offerLogs.length})
+          </button>
+        </div>
+
+        {/* Send Offers Tab */}
+        {activeTab === 'send' && (
+          <>
+        {/* Action Bar */}
+        {items.length > 0 && (
+          <Card className="bg-gray-800 border-gray-700 mb-6">
+            <CardContent className="p-4">
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex items-center gap-2">
+                  <label htmlFor="discount-input" className="text-sm text-gray-300">Discount %:</label>
+                  <input
+                    id="discount-input"
+                    type="number"
+                    value={discountPercent}
+                    onChange={(e) => setDiscountPercent(Number(e.target.value))}
+                    min="5"
+                    max="50"
+                    className="w-20 px-3 py-2 bg-gray-700 border border-gray-600 rounded text-white"
+                    aria-label="Discount percentage"
+                  />
                 </div>
 
-                <div className="flex items-center gap-3">
-                  {!extensionId && (
-                     <div className="flex items-center gap-2">
-                       <input
-                          type="text"
-                          value={extensionId}
-                          onChange={handleExtensionIdChange}
-                          placeholder="Manual ID entry..."
-                          className="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-xs text-white placeholder-gray-600 focus:outline-none focus:border-purple-500 w-48 font-mono"
-                        />
-                     </div>
+                <div className="flex items-center gap-4">
+                  {selectedCount > 0 && (
+                    <span className="text-sm text-gray-300">
+                      {selectedCount} selected ({selectedWatchers} watchers)
+                    </span>
                   )}
                   <Button
-                    onClick={handleDownloadExtension}
-                    variant="secondary"
-                    size="sm"
-                    className="text-xs flex items-center gap-2 hover:bg-purple-500/10 hover:text-purple-400 hover:border-purple-500/30 transition-all"
+                    onClick={sendOffersToWatchers}
+                    disabled={selectedCount === 0 || isBulkLoading || selectedWatchers === 0}
+                    className="bg-green-600 hover:bg-green-700"
+                    title="Send promotional offers directly to buyers watching your items"
                   >
-                    <Download className="h-3 w-3" />
-                    {extensionId ? 'Update Extension' : 'Download Extension'}
+                    <Send className="mr-2 h-4 w-4" />
+                    📧 Send to Watchers ({selectedWatchers})
+                  </Button>
+                  <Button
+                    onClick={enableBestOffer}
+                    disabled={selectedCount === 0 || isBulkLoading}
+                    className="bg-blue-600 hover:bg-blue-700"
+                    title="Enable Best Offer feature (allows buyers to make offers)"
+                  >
+                    <Send className="mr-2 h-4 w-4" />
+                    Enable Best Offer ({selectedCount})
                   </Button>
                 </div>
               </div>
+            </CardContent>
+          </Card>
+        )}
 
-              {/* Debug Actions Row */}
-              <div className="flex items-center gap-2 pt-2 border-t border-gray-700/30 flex-wrap">
-                <span className="text-xs text-gray-500 font-mono">DEBUG</span>
-                <Button
-                  onClick={() => setIsDiagnosticsOpen(true)}
-                  variant="secondary"
-                  size="sm"
-                  className="h-7 text-xs bg-purple-900/20 border-purple-700/50 text-purple-300"
-                >
-                  <Terminal className="h-3 w-3 mr-1" /> Diagnostics
-                </Button>
-                <Button
-                  onClick={handlePingExtension}
-                  variant="secondary"
-                  size="sm"
-                  className="h-7 text-xs bg-gray-800 border-gray-700"
-                >
-                  📡 Test Connectivity
-                </Button>
-                <Button
-                  onClick={fetchExtensionStatus}
-                  variant="secondary"
-                  size="sm"
-                  className="h-7 text-xs bg-gray-800 border-gray-700"
-                  disabled={!extensionId}
-                >
-                  🔄 Refresh Status
-                </Button>
-                {extensionStatus?.version ? (
-                  <span className="text-[11px] text-gray-400">
-                    v{extensionStatus.version} · {formatTimestamp(extensionStatus.timestamp)}
-                  </span>
-                ) : (
-                  <span className="text-[11px] text-gray-500">No status yet</span>
-                )}
-                {extensionError && (
-                  <span className="text-[11px] text-red-400 truncate max-w-[220px]" title={extensionError}>
-                    {extensionError}
-                  </span>
-                )}
-              </div>
-            </div>
+        {/* Items Table */}
+        {isLoading ? (
+          <div className="flex flex-col items-center justify-center py-12">
+            <RefreshCw className="h-8 w-8 text-gray-400 animate-spin mx-auto mb-4" />
+            <p className="text-gray-400">Loading items...</p>
           </div>
-
-          {/* Stats Grid - More Compact */}
-          <div className="grid grid-cols-3 gap-4">
-            <div className="bg-gray-800/50 rounded-lg p-4 border border-gray-700/50">
-              <div className="text-2xl font-bold text-green-400">
-                {connections.filter(c => c.connected).length}
-              </div>
-              <div className="text-sm text-gray-400">Connected</div>
-            </div>
-            <div className="bg-gray-800/50 rounded-lg p-4 border border-gray-700/50">
-              <div className="text-2xl font-bold text-gray-400">
-                {connections.filter(c => !c.connected).length}
-              </div>
-              <div className="text-sm text-gray-400">Not Connected</div>
-            </div>
-            <div className="bg-gray-800/50 rounded-lg p-4 border border-gray-700/50">
-              <div className="text-2xl font-bold text-purple-400">
-                {connections.length}
-              </div>
-              <div className="text-sm text-gray-400">Total</div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Marketplace Cards */}
-      <div className="p-6 space-y-4">
-        {connections.map((connection) => {
-          const info = marketplaceData[connection.marketplace];
-          const isExpired = connection.expiresAt && new Date(connection.expiresAt) < new Date();
-          const isSyncing = syncing === connection.marketplace;
-          const isImporting = importing === connection.marketplace;
-          const extStatus = extensionStatus?.marketplaces?.[connection.marketplace];
-          const isExtensionReady = !!extensionId;
-          
-          return (
-            <div
-              key={connection.marketplace}
-              className={`
-                relative overflow-hidden rounded-xl border-2 transition-all
-                ${connection.connected && !isExpired
-                  ? `${info.borderColor} ${info.bgColor}`
-                  : 'border-gray-700/50 bg-gray-800/30'
-                }
-                hover:scale-[1.02] hover:shadow-xl
-              `}
-            >
-              {/* Gradient Overlay */}
-              {connection.connected && !isExpired && (
-                <div className={`absolute inset-0 bg-gradient-to-br ${info.color} opacity-5`} />
-              )}
-
-              <div className="relative p-6">
-                {/* Header */}
-                <div className="flex items-start justify-between mb-4">
-                  <div className="flex items-center gap-4 flex-1">
-                    <div className="text-5xl">{info.icon}</div>
-                    <div className="flex-1">
-                      <h3 className="text-2xl font-bold text-white flex items-center gap-2">
-                        {info.name}
-                        {connection.connected && !isExpired ? (
-                          <CheckCircle className="h-5 w-5 text-green-400" />
-                        ) : isExpired ? (
-                          <AlertCircle className="h-5 w-5 text-yellow-400" />
-                        ) : (
-                          <XCircle className="h-5 w-5 text-gray-500" />
-                        )}
-                      </h3>
-                      <p className="text-gray-400 text-sm">{info.description}</p>
-                    </div>
-                  </div>
-                  
-                  {/* Quick Actions - Show if connected OR extension ready */}
-                  {((connection.connected && !isExpired) || (isExtensionReady && connection.marketplace === 'ebay')) && (
-                    <Button
-                      onClick={() => handleImportFromMarketplace(connection.marketplace)}
-                      variant="primary"
-                      size="sm"
-                      disabled={isImporting}
-                      className="flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white border-0"
-                    >
-                      <Import className={`h-4 w-4 ${isImporting ? 'animate-bounce' : ''}`} />
-                      {isImporting ? 'Importing...' : 'Import Items'}
-                    </Button>
-                  )}
-                </div>
-
-                {/* Connection Status */}
-                <div className="space-y-3">
-                  {connection.connected && !isExpired ? (
-                    <>
-                      {/* Connected Info */}
-                      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                        <div className="bg-gray-900/50 rounded-lg p-3 border border-gray-700/50">
-                          <div className="flex items-center gap-2 mb-1">
-                            <Cookie className="h-4 w-4 text-purple-400" />
-                            <span className="text-xs text-gray-400">Cookies</span>
-                          </div>
-                          <div className="text-lg font-bold text-white">
-                            {extStatus?.cookieCount ?? connection.cookieCount ?? 0}
-                          </div>
-                          <div className="text-[10px] text-gray-500 mt-1">
-                            {extStatus?.lastSource ? `Source: ${extStatus.lastSource}` : 'Stored copy'}
-                          </div>
-                        </div>
-
-                        <div className="bg-gray-900/50 rounded-lg p-3 border border-gray-700/50">
-                          <div className="flex items-center gap-2 mb-1">
-                            <Clock className="h-4 w-4 text-blue-400" />
-                            <span className="text-xs text-gray-400">Last Capture</span>
-                          </div>
-                          <div className="text-sm font-semibold text-white">
-                            {extStatus?.lastSync ? formatTimestamp(extStatus.lastSync) : formatTimeAgo(connection.lastValidated)}
-                          </div>
-                          {extStatus?.lastError && (
-                            <div className="text-[10px] text-red-400 mt-1 truncate">{extStatus.lastError}</div>
+        ) : items.length === 0 ? (
+          <Card className="bg-gray-800 border-gray-700">
+            <CardContent className="p-12 text-center">
+              <Package className="h-16 w-16 text-gray-400 mx-auto mb-4" />
+              <h2 className="text-xl font-bold text-white mb-2">No eBay Items Found</h2>
+              <p className="text-gray-400 mb-4">
+                Import your eBay items first to send offers.
+              </p>
+              <Button
+                onClick={() => window.location.href = '/ebay'}
+                className="bg-blue-600 hover:bg-blue-700"
+              >
+                Go to eBay Integration
+              </Button>
+            </CardContent>
+          </Card>
+        ) : (
+          <Card className="bg-gray-800 border-gray-700">
+            <CardContent className="p-0">
+              <div className="overflow-x-auto">
+                <table className="w-full">
+                  <thead className="bg-gray-900/50 border-b border-gray-700">
+                    <tr>
+                      <th className="px-4 py-3 text-left">
+                        <button
+                          type="button"
+                          onClick={toggleSelectAll}
+                          className="text-gray-400 hover:text-white"
+                        >
+                          {items.every(i => i.isSelected) ? (
+                            <CheckSquare className="h-5 w-5" />
+                          ) : (
+                            <Square className="h-5 w-5" />
                           )}
-                        </div>
+                        </button>
+                      </th>
+                      <th className="px-4 py-3 text-left text-sm font-semibold text-gray-300">Image</th>
+                      <th className="px-4 py-3 text-left text-sm font-semibold text-gray-300">Item</th>
+                      <th className="px-4 py-3 text-left text-sm font-semibold text-gray-300">Current Price</th>
+                      <th className="px-4 py-3 text-left text-sm font-semibold text-gray-300">Your Offer Price</th>
+                      <th className="px-4 py-3 text-left text-sm font-semibold text-gray-300">Watchers</th>
+                      <th className="px-4 py-3 text-left text-sm font-semibold text-gray-300">Potential Buyers</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-700">
+                    {items.map((item) => {
+                      const hasRecentOffer = !item.canSendOffer;
+                      const canSelect = item.canSendOffer;
 
-                        <div className="bg-gray-900/50 rounded-lg p-3 border border-gray-700/50">
-                          <div className="flex items-center gap-2 mb-1">
-                            <Shield className="h-4 w-4 text-green-400" />
-                            <span className="text-xs text-gray-400">Expires</span>
+                      return (
+                      <tr
+                        key={item.id}
+                        className={`hover:bg-gray-700/50 ${item.isSelected ? 'bg-blue-900/20' : ''} ${hasRecentOffer ? 'opacity-60' : ''}`}
+                      >
+                        <td className="px-4 py-3">
+                          <button
+                            type="button"
+                            onClick={() => canSelect && toggleItem(item.id)}
+                            className={`text-gray-400 ${canSelect ? 'hover:text-white cursor-pointer' : 'cursor-not-allowed'}`}
+                            disabled={!canSelect}
+                            title={hasRecentOffer ? 'Offer already sent in last 24 hours' : 'Select item'}
+                          >
+                            {item.isSelected ? (
+                              <CheckSquare className="h-5 w-5 text-blue-400" />
+                            ) : (
+                              <Square className="h-5 w-5" />
+                            )}
+                          </button>
+                        </td>
+                        <td className="px-4 py-3">
+                          {item.imageUrl && (
+                            <img
+                              src={item.imageUrl}
+                              alt={item.name}
+                              className="w-12 h-12 object-cover rounded"
+                            />
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="text-white font-medium">{item.name}</div>
+                          <div className="text-xs text-gray-400">{item.size}</div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div>
+                            <div className="text-green-400 font-semibold">
+                              {formatCurrency(item.liveCurrentPrice || item.sellingPrice)}
+                            </div>
+                            {item.liveCurrentPrice && item.liveCurrentPrice !== item.sellingPrice && (
+                              <div className="text-xs text-gray-500 line-through">
+                                {formatCurrency(item.sellingPrice)}
+                              </div>
+                            )}
                           </div>
-                          <div className={`text-sm font-semibold ${
-                            formatExpiresIn(connection.expiresAt) === 'Expired' 
-                              ? 'text-red-400' 
-                              : 'text-white'
-                          }`}>
-                            {formatExpiresIn(connection.expiresAt)}
-                          </div>
-                        </div>
-
-                        {connection.email && (
-                          <div className="bg-gray-900/50 rounded-lg p-3 border border-gray-700/50">
-                            <div className="text-xs text-gray-400 mb-1">Email</div>
-                            <div className="text-sm font-semibold text-white truncate">
-                              {connection.email}
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-2">
+                            <span className="text-gray-400">$</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="1"
+                              value={(getOfferPrice(item)).toFixed(2)}
+                              onChange={(e) => {
+                                const price = parseFloat(e.target.value);
+                                if (!isNaN(price) && price > 0) {
+                                  setItems(items.map(i =>
+                                    i.id === item.id ? { ...i, customOfferPrice: Math.round(price * 100) } : i
+                                  ));
+                                }
+                              }}
+                              className="w-24 px-2 py-1 bg-gray-700 border border-gray-600 rounded text-white text-sm"
+                              aria-label={`Offer price for ${item.name}`}
+                            />
+                            <div className="flex flex-col">
+                              <span className="text-xs text-gray-400">
+                                ({item.suggestedDiscount}% off)
+                              </span>
+                              {item.bestOfferEnabled && (
+                                <span className="text-xs text-blue-400">
+                                  ✓ Active
+                                </span>
+                              )}
                             </div>
                           </div>
-                        )}
-                      </div>
-
-                      {/* Actions */}
-                      <div className="flex gap-3 pt-2">
-                        <Button
-                          onClick={() => handleSyncCookies(connection.marketplace)}
-                          variant="primary"
-                          size="sm"
-                          disabled={isSyncing}
-                          className="flex-1 flex items-center justify-center gap-2"
-                        >
-                          <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin' : ''}`} />
-                          {isSyncing ? 'Syncing...' : 'Re-Sync Cookies'}
-                        </Button>
-                        <Button
-                          onClick={() => openMarketplace(info.url)}
-                          variant="secondary"
-                          size="sm"
-                          className="flex-1 flex items-center justify-center gap-2"
-                        >
-                          <ExternalLink className="h-4 w-4" />
-                          Open {info.name}
-                        </Button>
-                        <Button
-                          onClick={() => handleDisconnect(connection.marketplace)}
-                          variant="secondary"
-                          size="sm"
-                          className="px-6 text-red-400 hover:text-red-300 hover:bg-red-900/20"
-                        >
-                          Disconnect
-                        </Button>
-                      </div>
-                    </>
-                  ) : isExpired ? (
-                    <>
-                      {/* Expired State */}
-                      <div className="bg-yellow-900/20 border border-yellow-700/50 rounded-lg p-4">
-                        <div className="flex items-center gap-2 text-yellow-400 mb-2">
-                          <AlertCircle className="h-5 w-5" />
-                          <span className="font-semibold">Connection Expired</span>
-                        </div>
-                        <p className="text-sm text-gray-300 mb-4">
-                          Your cookies have expired. Visit {info.name} to refresh them, then click Re-Sync.
-                        </p>
-                        <div className="flex gap-3">
-                           <Button
-                            onClick={() => handleSyncCookies(connection.marketplace)}
-                            variant="primary"
-                            size="sm"
-                            disabled={isSyncing}
-                            className="flex-1 flex items-center justify-center gap-2"
-                          >
-                            <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin' : ''}`} />
-                            {isSyncing ? 'Syncing...' : 'Re-Sync'}
-                          </Button>
-                          <Button
-                            onClick={() => openMarketplace(info.url)}
-                            variant="secondary"
-                            size="sm"
-                            className="flex-1 flex items-center justify-center gap-2"
-                          >
-                            <ExternalLink className="h-4 w-4" />
-                            Open {info.name}
-                          </Button>
-                          <Button
-                            onClick={() => handleDisconnect(connection.marketplace)}
-                            variant="secondary"
-                            size="sm"
-                            className="px-6 text-red-400 hover:text-red-300 hover:bg-red-900/20"
-                          >
-                            Remove
-                          </Button>
-                        </div>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      {/* Not Connected State */}
-                      <div className="bg-gray-900/50 border border-gray-700/50 rounded-lg p-4">
-                        <div className="flex items-center gap-2 text-gray-400 mb-2">
-                          {isExtensionReady ? (
-                            <CheckCircle className="h-5 w-5 text-purple-400" />
-                          ) : (
-                            <XCircle className="h-5 w-5 text-gray-500" />
-                          )}
-                          <span className="font-semibold">
-                            {isExtensionReady ? 'Extension Ready' : 'Not Connected'}
-                          </span>
-                        </div>
-                        <p className="text-sm text-gray-400 mb-4">
-                          {isExtensionReady 
-                            ? `Click "Login & Capture" to open ${info.name} and automatically save your session.`
-                            : `Install extension first, then use "Login & Capture" to connect.`
-                          }
-                        </p>
-                        
-                        {/* If login window is open for this marketplace */}
-                        {loginWindows[connection.marketplace] && (
-                          <div className="mb-4 p-3 bg-yellow-900/20 border border-yellow-600/30 rounded-lg">
-                            <p className="text-sm text-yellow-400 font-medium mb-2">
-                              🔐 Login window is open
-                            </p>
-                            <p className="text-xs text-yellow-300/80 mb-3">
-                              We'll automatically capture cookies in a few seconds, or click below when you're logged in.
-                            </p>
-                            <Button
-                              onClick={(e) => handleCaptureNow(connection.marketplace, e)}
-                              variant="primary"
-                              size="sm"
-                              className="w-full bg-yellow-600 hover:bg-yellow-700"
-                              type="button"
-                            >
-                              Capture Cookies Now
-                            </Button>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-2">
+                            <span className="text-white font-medium">{item.watchCount}</span>
+                            {hasRecentOffer && (
+                              <span className="text-xs px-2 py-0.5 rounded-full bg-orange-900/50 text-orange-400 border border-orange-600/30">
+                                Offer sent {item.lastOfferSent ? new Date(item.lastOfferSent).toLocaleDateString() : 'recently'}
+                              </span>
+                            )}
                           </div>
-                        )}
+                        </td>
+                        <td className="px-4 py-3">
+                          {hasRecentOffer ? (
+                            <span className="text-gray-500 text-sm">
+                              Must wait 24 hours between offers
+                            </span>
+                          ) : (
+                            <span className="text-blue-400 font-medium">
+                              {item.watchCount} watchers + all Best Offer buyers
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+          </>
+        )}
 
-                        <div className="flex gap-3">
-                          <Button
-                            onClick={() => handleLoginAndSync(connection.marketplace)}
-                            variant="primary"
-                            size="sm"
-                            disabled={isSyncing || !!loginWindows[connection.marketplace]}
-                            className="flex-1 flex items-center justify-center gap-2 bg-gradient-to-r from-green-600 to-emerald-600 hover:from-green-700 hover:to-emerald-700"
-                            type="button"
-                          >
-                            <Shield className="h-4 w-4" />
-                            {loginWindows[connection.marketplace] ? 'Login Window Open' : 'Login & Capture'}
-                          </Button>
-                          <Button
-                            onClick={() => handleSyncCookies(connection.marketplace)}
-                            variant="secondary"
-                            size="sm"
-                            disabled={isSyncing}
-                            className="flex items-center justify-center gap-2"
-                            title="Manual sync if you're already logged in"
-                          >
-                            <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin' : ''}`} />
-                            {isSyncing ? 'Syncing...' : 'Manual Sync'}
-                          </Button>
-                        </div>
-                      </div>
-                    </>
-                  )}
+        {/* Offer Logs Tab */}
+        {activeTab === 'logs' && (
+          <Card className="bg-gray-800 border-gray-700">
+            <CardContent className="p-0">
+              {logsLoading ? (
+                <div className="flex flex-col items-center justify-center py-12">
+                  <RefreshCw className="h-8 w-8 text-gray-400 animate-spin mx-auto mb-4" />
+                  <p className="text-gray-400">Loading offer logs...</p>
                 </div>
-              </div>
-            </div>
-          );
-        })}
+              ) : offerLogs.length === 0 ? (
+                <div className="p-12 text-center">
+                  <Clock className="h-16 w-16 text-gray-400 mx-auto mb-4" />
+                  <h2 className="text-xl font-bold text-white mb-2">No Offer Logs Yet</h2>
+                  <p className="text-gray-400">
+                    Send some offers and they'll appear here!
+                  </p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full">
+                    <thead className="bg-gray-900/50 border-b border-gray-700">
+                      <tr>
+                        <th className="px-4 py-3 text-left text-sm font-semibold text-gray-300">Expiration</th>
+                        <th className="px-4 py-3 text-left text-sm font-semibold text-gray-300">Item</th>
+                        <th className="px-4 py-3 text-left text-sm font-semibold text-gray-300">Buyer Offer</th>
+                        <th className="px-4 py-3 text-left text-sm font-semibold text-gray-300">Buyer</th>
+                        <th className="px-4 py-3 text-left text-sm font-semibold text-gray-300">Message</th>
+                        <th className="px-4 py-3 text-left text-sm font-semibold text-gray-300">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-700">
+                      {offerLogs.map((log) => (
+                        <tr key={log.id} className="hover:bg-gray-700/50">
+                          <td className="px-4 py-3">
+                            <div className="text-white text-sm">
+                              {log.expirationTime ? new Date(log.expirationTime).toLocaleDateString() : 'N/A'}
+                            </div>
+                            <div className="text-xs text-gray-400">
+                              {log.expirationTime ? new Date(log.expirationTime).toLocaleTimeString() : ''}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-3">
+                              {log.itemImage && (
+                                <img
+                                  src={log.itemImage}
+                                  alt={log.itemName}
+                                  className="w-10 h-10 object-cover rounded"
+                                />
+                              )}
+                              <div>
+                                <div className="text-white font-medium text-sm">{log.itemName}</div>
+                                <div className="text-xs text-gray-400">ID: {log.itemId}</div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-green-400 font-semibold text-lg">
+                            {formatCurrency(log.offerPrice)}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="text-white text-sm">
+                              {log.buyerUserId || 'Anonymous'}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="text-gray-300 text-sm max-w-xs truncate" title={log.buyerMessage}>
+                              {log.buyerMessage || 'No message'}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            {log.status === 'Active' ? (
+                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-900 text-green-300">
+                                ✓ Active
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-gray-700 text-gray-300">
+                                {log.status || 'Unknown'}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        )}
       </div>
-
-      {/* Help Section */}
-      <div className="p-6 pb-24">
-        <div className="bg-gradient-to-r from-purple-900/20 to-blue-900/20 border border-purple-700/30 rounded-xl p-6">
-          <h3 className="text-lg font-bold text-white mb-3 flex items-center gap-2">
-            <HelpCircle className="h-5 w-5 text-purple-400" />
-            How to Connect
-          </h3>
-          <ol className="space-y-3 text-sm text-gray-300">
-            <li className="flex gap-3">
-              <span className="text-purple-400 font-bold min-w-[24px]">1.</span>
-              <div>
-                <div className="font-semibold text-white mb-1">Install Extension</div>
-                <div>Click "Download Extension" above. Unzip and load in <span className="font-mono bg-gray-900 px-1 rounded">chrome://extensions</span></div>
-              </div>
-            </li>
-            <li className="flex gap-3">
-              <span className="text-purple-400 font-bold min-w-[24px]">2.</span>
-              <div>
-                <div className="font-semibold text-white mb-1">Auto-Connect</div>
-                <div>Reload this page. The extension should automatically connect. If not, enter the ID manually.</div>
-              </div>
-            </li>
-            <li className="flex gap-3">
-              <span className="text-purple-400 font-bold min-w-[24px]">3.</span>
-              <div>
-                <div className="font-semibold text-white mb-1">Visit Marketplace</div>
-                <div>Log in to eBay, Poshmark, or Depop in another tab. The extension will capture your session.</div>
-              </div>
-            </li>
-            <li className="flex gap-3">
-              <span className="text-purple-400 font-bold min-w-[24px]">4.</span>
-              <div>
-                <div className="font-semibold text-white mb-1">Sync</div>
-                <div>Come back here and click "Sync Cookies" on the marketplace card.</div>
-              </div>
-            </li>
-          </ol>
-        </div>
-      </div>
-
-      <DiagnosticsModal 
-        open={isDiagnosticsOpen} 
-        onClose={() => setIsDiagnosticsOpen(false)} 
-        report={diagnosticsReport}
-        isLoading={diagnosticsLoading}
-        onRunDiagnostics={handleRunDiagnostics}
-      />
     </div>
   );
-};
+}

@@ -1,23 +1,12 @@
-// Flippable Pokemon card hanger component
+// Modern inventory card component with flip animation
 import React, { useState } from 'react';
-import type { Item, ItemTag } from '../types/item';
+import type { Item } from '../types/item';
 import { clsx } from 'clsx';
-import { Save, X, Image as ImageIcon, Printer, Info, Copy as CopyIcon } from 'lucide-react';
+import { Save, X, Image as ImageIcon, Info, Copy as CopyIcon, MoreVertical, Upload, Clock, DollarSign, Tag as TagIcon } from 'lucide-react';
 import { toast } from 'sonner';
-import { BarcodeImage } from './BarcodeImage';
 import { EbayDetailsModal } from './EbayDetailsModal';
-import { createRelistingFromItem } from '../services/relisting';
-import { useAuthStore } from '../store/useAuthStore';
-
-// Pokemon energy types for each category with border colors
-const ENERGY_TYPES: Record<ItemTag, { symbol: string; color: string; borderColor: string; name: string }> = {
-  'Hoodie': { symbol: '👻', color: 'text-purple-500', borderColor: '#A040A0', name: 'Psychic' },
-  'Jersey': { symbol: '🌿', color: 'text-green-500', borderColor: '#78C850', name: 'Grass' },
-  'Polo': { symbol: '⚙️', color: 'text-gray-400', borderColor: '#B8B8D0', name: 'Steel' },
-  'Pullover/Jackets': { symbol: '🔥', color: 'text-red-500', borderColor: '#F08030', name: 'Fire' },
-  'T-shirts': { symbol: '💧', color: 'text-blue-500', borderColor: '#6890F0', name: 'Water' },
-  'Bottoms': { symbol: '👊', color: 'text-orange-700', borderColor: '#C03028', name: 'Fighting' },
-};
+import { ListToEbayModal } from './ListToEbayModal';
+import { ebayService } from '../services/ebayService';
 
 interface ClosetHangerProps {
   item: Item;
@@ -27,10 +16,9 @@ interface ClosetHangerProps {
   onPrintLabel?: (item: Item) => void;
   isDragging?: boolean;
   position?: number;
+  isSelected?: boolean;
+  onSelect?: (itemId: string, selected: boolean) => void;
 }
-
-// All category options for the switcher
-const ALL_CATEGORIES: ItemTag[] = ['Hoodie', 'Jersey', 'Polo', 'Pullover/Jackets', 'T-shirts', 'Bottoms'];
 
 export const ClosetHanger: React.FC<ClosetHangerProps> = ({
   item,
@@ -38,21 +26,18 @@ export const ClosetHanger: React.FC<ClosetHangerProps> = ({
   onUpdate,
   onPrintLabel: _onPrintLabel, // Print handled inline now
   isDragging = false,
+  isSelected = false,
+  onSelect,
 }) => {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const [isFlipped, setIsFlipped] = useState(false);
   const [isDropping, setIsDropping] = useState(false);
   const [editData, setEditData] = useState(item);
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
-  const [showCategorySwitcher, setShowCategorySwitcher] = useState(false);
   const [showEbayDetails, setShowEbayDetails] = useState(false);
+  const [showListToEbay, setShowListToEbay] = useState(false);
   const [isCreatingRelisting, setIsCreatingRelisting] = useState(false);
-  const { user } = useAuthStore();
-
-  // Get energy type based on primary tag
-  const energyType = item.tags.length > 0 
-    ? ENERGY_TYPES[item.tags[0]] 
-    : { symbol: '⭐', color: 'text-gray-400', borderColor: '#CCCCCC', name: 'Normal' };
+  const [showActionsMenu, setShowActionsMenu] = useState(false);
   
   // Image gallery - support up to 5 images stored in special format in notes field
   // Format: __IMG__:["url1","url2"]__NOTES__:actual user notes
@@ -76,7 +61,26 @@ export const ClosetHanger: React.FC<ClosetHangerProps> = ({
         }
       }
     } catch {}
-    return item.imageUrl ? [item.imageUrl] : [];
+
+    // Fallback priority: imageUrl > ebayPhotos > ebayPrimaryImage
+    if (item.imageUrl) {
+      return [item.imageUrl];
+    }
+
+    // Use eBay photos if available (prioritize Firebase backup URLs)
+    if (item.ebayPhotos && item.ebayPhotos.length > 0) {
+      return item.ebayPhotos
+        .sort((a, b) => a.order - b.order) // Sort by order
+        .map(photo => photo.firebaseStorageUrl || photo.ebayUrl) // Prefer Firebase URLs
+        .filter(url => url);
+    }
+
+    // Last resort: primary eBay image
+    if (item.ebayPrimaryImage) {
+      return [item.ebayPrimaryImage];
+    }
+
+    return [];
   };
   
   // Extract actual user notes (without image gallery encoding)
@@ -106,29 +110,35 @@ export const ClosetHanger: React.FC<ClosetHangerProps> = ({
   const today = new Date();
   const daysSinceList = Math.floor((today.getTime() - listingDate.getTime()) / (1000 * 60 * 60 * 24));
   const daysListed = daysSinceList;
-  
-  // HP Calculation (31 days countdown - HP = days remaining)
-  const DAYS_UNTIL_ELIMINATION = 31;
-  
-  const getHP = (): number => {
-    const daysRemaining = DAYS_UNTIL_ELIMINATION - daysListed;
-    if (daysRemaining <= 0) return 0;
-    return daysRemaining; // HP directly equals days remaining
+
+  // Warning system for stale items (30+ days old)
+  const isStaleItem = daysListed >= 30;
+
+  // Status badge color based on item condition (Apple glass style)
+  const getStatusColor = (): string => {
+    if (item.status === 'SOLD') return 'bg-green-500/10 text-green-700 border-green-200';
+    if (item.status === 'Inactive') return 'bg-gray-500/10 text-gray-700 border-gray-200';
+    if (isStaleItem) return 'bg-orange-500/10 text-orange-700 border-orange-200';
+    return 'bg-blue-500/10 text-blue-700 border-blue-200';
   };
-  
-  const isEliminated = (): boolean => {
-    return daysListed >= DAYS_UNTIL_ELIMINATION;
+
+  // Get the display price - prioritize manualPriceCents (in cents), fall back to sellingPrice, then ebayPrice
+  const getDisplayPrice = (): number => {
+    // Priority 1: manualPriceCents (from AI/bulk updates)
+    if (item.manualPriceCents !== undefined && item.manualPriceCents !== null && item.manualPriceCents > 0) {
+      return item.manualPriceCents / 100; // Convert cents to dollars
+    }
+    // Priority 2: sellingPrice (from imports)
+    if (item.sellingPrice && item.sellingPrice > 0) {
+      return item.sellingPrice;
+    }
+    // Priority 3: ebayPrice (from eBay imports, in cents)
+    if (item.ebayPrice && item.ebayPrice > 0) {
+      return item.ebayPrice / 100; // Convert cents to dollars
+    }
+    return 0;
   };
-  
-  // Warning system - yellow border for missing images
-  const hasYellowWarning = (): boolean => {
-    // Yellow warning if no images
-    const noImages = !item.imageUrl && imageGallery.length === 0;
-    return noImages;
-  };
-  
-  const showYellowBorder = hasYellowWarning();
-  
+
   // Format helpers
   const formatCurrency = (amount: number): string => {
     return new Intl.NumberFormat('en-US', {
@@ -245,43 +255,51 @@ export const ClosetHanger: React.FC<ClosetHangerProps> = ({
     setIsFlipped(false);
   };
 
-  // Handle category/gym change
-  const handleCategoryChange = (newCategory: ItemTag) => {
-    if (onUpdate && newCategory !== item.tags[0]) {
-      const updatedItem = {
-        ...item,
-        tags: [newCategory],
-      };
-      onUpdate(updatedItem);
-      toast.success(`Moved to ${ENERGY_TYPES[newCategory].name}!`);
-    }
-    setShowCategorySwitcher(false);
-  };
 
-  // Handle creating a relisting from eBay data
+  // Handle relisting using eBay's End-Relist workflow
   const handleCreateRelisting = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!user) {
-      toast.error('User not authenticated');
+
+    if (!item.ebayListingId) {
+      toast.error('No eBay listing ID found');
       return;
     }
 
     try {
       setIsCreatingRelisting(true);
-      const relistingItem = await createRelistingFromItem(item, user.id);
+      setShowActionsMenu(false);
 
-      // In a real app, you'd save this and navigate to an edit form
-      // For now, we'll copy the data to clipboard and show a toast
-      const summary = `New relisting created:\nTitle: ${relistingItem.name}\nPrice: $${relistingItem.sellingPrice}\nBarcode: ${relistingItem.barcode}`;
+      // Step 1: End the active listing
+      toast.info('Ending active listing...');
+      await ebayService.endItem(item.ebayListingId);
 
-      await navigator.clipboard.writeText(summary);
-      toast.success('Relisting prepared! Summary copied to clipboard.');
+      // Step 2: Relist with all details automatically copied
+      toast.info('Relisting item...');
+      const result = await ebayService.relistItem(item.ebayListingId);
 
-      // Log the item data for debugging
-      console.log('Relisting prepared:', relistingItem);
+      if (result.success) {
+        toast.success(
+          <div className="flex flex-col gap-1">
+            <span className="font-semibold">Successfully relisted!</span>
+            <span className="text-xs">New Item ID: {result.itemId}</span>
+            <a
+              href={result.listingUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-blue-400 hover:text-blue-300 underline text-xs"
+            >
+              View listing
+            </a>
+          </div>,
+          { duration: 10000 }
+        );
+        console.log('Relist successful:', result);
+      } else {
+        toast.error('Failed to relist item');
+      }
     } catch (error) {
-      console.error('Failed to create relisting:', error);
-      toast.error('Failed to create relisting');
+      console.error('Failed to relist:', error);
+      toast.error(error instanceof Error ? error.message : 'Failed to relist item');
     } finally {
       setIsCreatingRelisting(false);
     }
@@ -322,155 +340,102 @@ export const ClosetHanger: React.FC<ClosetHangerProps> = ({
           transition: 'transform 0.6s cubic-bezier(0.4, 0.0, 0.2, 1)',
         }}
       >
-        {/* Warning Border Wrapper */}
+        {/* FRONT SIDE - Apple Glass Card */}
         <div
-          className="relative rounded-xl"
+          className="relative rounded-2xl overflow-hidden shadow-lg backdrop-blur-xl border border-white/20"
+          onDoubleClick={handleDoubleClick}
           style={{
-            padding: showYellowBorder ? '4px' : '0',
-            background: showYellowBorder ? '#FACC15' : 'transparent',
+            backfaceVisibility: 'hidden',
+            WebkitBackfaceVisibility: 'hidden',
+            background: 'rgba(255, 255, 255, 0.7)',
+            width: 'min(200px, 90vw)',
+            maxWidth: '200px',
           }}
         >
-          {/* FRONT SIDE - Pokemon Card */}
-          <div
-            className="relative rounded-xl overflow-hidden shadow-xl"
-            onDoubleClick={handleDoubleClick}
-            style={{
-              backfaceVisibility: 'hidden',
-              WebkitBackfaceVisibility: 'hidden',
-              background: '#1a1a1a',
-              border: `8px solid ${energyType.borderColor}`,
-              width: 'min(200px, 90vw)', // Mobile-optimized: scales down to 90% viewport width on small screens
-              maxWidth: '200px',
-            }}
-          >
-          {/* Header - Energy Type Name (left), Category, and HP (right) */}
-          <div className="px-2.5 pt-1 pb-0 relative">
-            <div className="flex justify-between items-center">
-              {/* Left: Energy Type Name with Symbol - CLICKABLE for category change */}
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setShowCategorySwitcher(!showCategorySwitcher);
-                }}
-                className="flex items-center gap-0.5 hover:opacity-80 transition-opacity rounded px-1 -ml-1 hover:bg-white/10"
-                title="Click to change category"
-              >
-                <span className="text-sm leading-none">{energyType.symbol}</span>
-                <span className="text-[9px] font-bold" style={{ color: energyType.borderColor }}>{energyType.name}</span>
-                <span className="text-[8px] text-gray-400 ml-0.5">▼</span>
-              </button>
-
-              {/* Right: HP */}
-              <div className="flex items-center gap-0.5 flex-shrink-0">
-                <span className="text-[9px] font-bold text-gray-400">HP</span>
-                <span className={`font-bold text-base leading-none ${isEliminated() ? 'text-gray-500' : 'text-red-400'}`}>
-                  {isEliminated() ? "0" : getHP()}
-                </span>
-              </div>
-            </div>
-
-            {/* Category Switcher Dropdown */}
-            {showCategorySwitcher && (
-              <div
-                className="absolute top-full left-0 mt-1 z-50 bg-gray-900 border border-gray-600 rounded-lg shadow-xl overflow-hidden"
-                style={{ minWidth: '140px' }}
-              >
-                {ALL_CATEGORIES.map((cat) => {
-                  const catEnergy = ENERGY_TYPES[cat];
-                  const isCurrentCategory = item.tags[0] === cat;
-                  return (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleCategoryChange(cat);
-                      }}
-                      className={clsx(
-                        "w-full flex items-center gap-2 px-2 py-1.5 text-left hover:bg-gray-700 transition-colors",
-                        isCurrentCategory && "bg-gray-700"
-                      )}
-                    >
-                      <span className="text-sm">{catEnergy.symbol}</span>
-                      <span className="text-[10px] font-bold" style={{ color: catEnergy.borderColor }}>
-                        {catEnergy.name}
-                      </span>
-                      {isCurrentCategory && <span className="text-[8px] text-green-400 ml-auto">✓</span>}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Category Tag & Item Name - same line */}
-            <div className="flex items-center gap-1.5 mt-0.5">
-              {item.tags.length > 0 && (
-                <span className="text-[7px] font-semibold px-1 py-0.5 rounded flex-shrink-0" style={{
-                  backgroundColor: `${energyType.borderColor}20`,
-                  color: energyType.borderColor
-                }}>
-                  {item.tags[0]}
-                </span>
-              )}
-
-              <h3 className="text-white font-bold text-[10px] leading-tight flex-1" style={{
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}>
-                {item.name}
-              </h3>
-            </div>
-            
-            {isEliminated() && (
-              <div className="text-[6px] text-red-400 font-bold text-center bg-red-950 rounded px-1 mt-0.5">
-                ELIMINATED - RELIST NOW
-              </div>
-            )}
-          </div>
-
-          {/* Main Image */}
-          <div className="px-2.5 pt-0.5">
-            <div className="relative h-32 bg-gradient-to-br from-gray-800 to-gray-900 rounded-lg overflow-hidden cursor-pointer touch-manipulation active:scale-95 transition-transform"
-              style={{ border: `2px solid ${energyType.borderColor}` }}
-              onClick={(e) => {
-                e.stopPropagation();
-                document.getElementById(`main-file-input-${item.id}`)?.click();
-              }}
+          {/* Selection Checkbox - Top Left Corner */}
+          {onSelect && (
+            <div
+              className="absolute top-2 left-2 z-10"
+              onClick={(e) => e.stopPropagation()}
             >
-              {imageGallery[selectedImageIndex] ? (
-                <img
-                  src={imageGallery[selectedImageIndex]}
-                  alt={item.name}
-                  className="w-full h-full object-cover"
-                  loading="lazy"
-                />
-              ) : (
-                <div className="w-full h-full flex flex-col items-center justify-center">
-                  <ImageIcon className="w-8 h-8 text-gray-500 mb-1" />
-                  <span className="text-[9px] text-gray-400 font-medium">Tap to add</span>
-                </div>
-              )}
               <input
-                id={`main-file-input-${item.id}`}
-                type="file"
-                accept="image/*"
-                multiple
-                className="hidden"
-                onChange={(e) => handleFileSelect(e, selectedImageIndex)}
-                aria-label={`Upload photo ${selectedImageIndex + 1} for ${item.name}`}
+                type="checkbox"
+                checked={isSelected}
+                onChange={(e) => {
+                  e.stopPropagation();
+                  onSelect(item.id, e.target.checked);
+                }}
+                className="w-5 h-5 cursor-pointer rounded border-2 border-gray-300 accent-blue-500"
+                aria-label={`Select ${item.name}`}
               />
             </div>
-            
-            {/* Thumbnails */}
-            <div className="flex gap-0.5 mt-1 mb-1">
+          )}
+
+          {/* Status Badge - Top Right Corner */}
+          <div className="absolute top-2 right-2 z-10">
+            <span className={`px-2 py-1 rounded-lg text-[8px] font-semibold border backdrop-blur-sm ${getStatusColor()}`}>
+              {item.status}
+            </span>
+          </div>
+
+          {/* Header - Item Name */}
+          <div className="px-3 pt-2 pb-2">
+            <h3 className="text-gray-900 font-bold text-sm leading-tight text-center">
+              {item.name}
+            </h3>
+          </div>
+
+          {/* Main Image with Glass Border */}
+          <div className="px-3 pt-1 pb-2">
+            <div className="relative rounded-xl overflow-hidden bg-white/40 backdrop-blur-sm border border-white/30 shadow-sm">
+              <div className="relative h-32 cursor-pointer touch-manipulation active:scale-95 transition-transform"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  document.getElementById(`main-file-input-${item.id}`)?.click();
+                }}
+              >
+                {imageGallery[selectedImageIndex] ? (
+                  <img
+                    src={imageGallery[selectedImageIndex]}
+                    alt={item.name}
+                    className="w-full h-full object-cover"
+                    loading="lazy"
+                    onError={(e) => {
+                      // If image fails to load, hide it and show placeholder
+                      e.currentTarget.style.display = 'none';
+                      const placeholder = e.currentTarget.nextElementSibling;
+                      if (placeholder) {
+                        (placeholder as HTMLElement).style.display = 'flex';
+                      }
+                    }}
+                  />
+                ) : null}
+                <div className={`w-full h-full flex flex-col items-center justify-center bg-gray-100/50 ${imageGallery[selectedImageIndex] ? 'hidden' : ''}`}>
+                  <ImageIcon className="w-8 h-8 text-gray-400 mb-1" />
+                  <span className="text-[9px] text-gray-500 font-medium">Tap to add</span>
+                </div>
+                <input
+                  id={`main-file-input-${item.id}`}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => handleFileSelect(e, selectedImageIndex)}
+                  aria-label={`Upload photo ${selectedImageIndex + 1} for ${item.name}`}
+                />
+              </div>
+            </div>
+
+            {/* Thumbnails - Image Gallery (5 slots) */}
+            <div className="flex gap-1 justify-center mt-2">
               {[0, 1, 2, 3, 4].map((idx) => (
                 <div
                   key={idx}
                   className={clsx(
-                    "w-6 h-6 rounded border cursor-pointer overflow-hidden flex-shrink-0",
-                    selectedImageIndex === idx ? "border-blue-600 border-2" : "border-gray-400"
+                    "w-7 h-7 rounded-lg border cursor-pointer overflow-hidden flex-shrink-0 transition-all bg-white/40 backdrop-blur-sm",
+                    selectedImageIndex === idx
+                      ? "border-blue-400 shadow-md ring-2 ring-blue-400/30"
+                      : "border-gray-300 hover:border-gray-400"
                   )}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -502,125 +467,49 @@ export const ClosetHanger: React.FC<ClosetHangerProps> = ({
             </div>
           </div>
 
-          {/* Attacks */}
-          <div className="px-2.5 pt-1.5 pb-1.5 space-y-1.5">
-            {/* Attack 1 - Hanger ID & Size */}
-            <div className="flex items-start gap-1.5 pb-1">
-              <span className="text-[10px] flex-shrink-0 pt-0.5">{energyType.symbol}</span>
-              <div className="flex-1 min-w-0">
-                <div className="flex justify-between items-start">
-                  <div className="min-w-0">
-                    <div className="text-gray-200 font-bold text-[9px]">Hanger ID</div>
-                    <div className="text-gray-400 text-[7px] mt-0.5">Size: {item.size || 'N/A'}</div>
-                  </div>
-                  <div className="text-purple-400 font-bold text-sm leading-none flex-shrink-0 ml-1.5">
-                    {item.hangerId || '-'}
-                  </div>
-                </div>
+          {/* Item Details */}
+          <div className="px-3 pb-3 space-y-2">
+            {/* Row 1: Hanger ID | Size */}
+            <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center gap-1.5 text-gray-500">
+                <TagIcon className="w-3.5 h-3.5" />
+                <span>Hanger ID:</span>
               </div>
+              <span className="font-bold text-blue-600">{item.hangerId || '-'}</span>
             </div>
 
-            {/* Attack 2 - Price */}
-            <div className="flex items-start gap-1.5">
-              <div className="flex gap-0.5 flex-shrink-0 pt-0.5">
-                <span className="text-[10px]">{energyType.symbol}</span>
-                <span className="text-[10px]">{energyType.symbol}</span>
-              </div>
-              <div className="flex-1 min-w-0">
-                <div className="flex justify-between items-start">
-                  <div className="min-w-0">
-                    <div className="text-gray-200 font-bold text-[9px]">Sale Price</div>
-                    <div className="text-gray-400 text-[7px] mt-0.5">Listed {formatDays(daysListed)}</div>
-                  </div>
-                  <div className="text-green-400 font-bold text-sm leading-none flex-shrink-0 ml-1.5">
-                    {formatCurrency(item.sellingPrice || 0)}
-                  </div>
-                </div>
-              </div>
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-gray-500">Size:</span>
+              <span className="font-semibold text-gray-900">{item.size || 'N/A'}</span>
             </div>
-          </div>
 
-
-          {/* Barcode Section */}
-          <div className="px-2.5 py-1.5">
-            {item.barcode ? (
-              <div className="space-y-1">
-                {/* QR code for easy screen scanning */}
-                <div className="flex justify-center">
-                  <BarcodeImage value={item.barcode} width={80} height={80} useQR={true} />
-                </div>
-                <p className="text-[8px] text-gray-400 text-center font-mono truncate">{item.barcode}</p>
-                {/* Action buttons */}
-                <div className="flex items-center justify-center gap-1">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (item.barcode && navigator.clipboard) {
-                        navigator.clipboard.writeText(item.barcode);
-                        toast.success('Barcode copied');
-                      }
-                    }}
-                    className="rounded bg-gray-700 px-1.5 py-0.5 text-[8px] font-semibold text-gray-200 hover:bg-gray-600"
-                  >
-                    Copy
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      // Open print window with just this barcode
-                      const printWindow = window.open('', '_blank', 'width=400,height=300');
-                      if (printWindow) {
-                        printWindow.document.write(`
-                          <html>
-                            <head>
-                              <title>Print Barcode - ${item.name}</title>
-                              <style>
-                                body { font-family: sans-serif; text-align: center; padding: 20px; }
-                                .label { border: 1px dashed #ccc; padding: 10px; display: inline-block; }
-                                .name { font-size: 12px; font-weight: bold; margin-bottom: 5px; }
-                                .size { font-size: 10px; color: #666; margin-bottom: 8px; }
-                                canvas { display: block; margin: 0 auto; }
-                              </style>
-                              <script src="https://cdn.jsdelivr.net/npm/bwip-js@3"></script>
-                            </head>
-                            <body>
-                              <div class="label">
-                                <div class="name">${item.name}</div>
-                                <div class="size">Size: ${item.size || 'N/A'}</div>
-                                <canvas id="barcode"></canvas>
-                              </div>
-                              <script>
-                                bwipjs.toCanvas('barcode', {
-                                  bcid: 'code128',
-                                  text: '${item.barcode}',
-                                  scale: 3,
-                                  height: 12,
-                                  includetext: true,
-                                  textxalign: 'center',
-                                });
-                                setTimeout(() => { window.print(); }, 500);
-                              </script>
-                            </body>
-                          </html>
-                        `);
-                        printWindow.document.close();
-                      }
-                    }}
-                    className="rounded bg-purple-700 px-1.5 py-0.5 text-[8px] font-semibold text-purple-100 hover:bg-purple-600 flex items-center gap-0.5"
-                  >
-                    <Printer className="w-2.5 h-2.5" />
-                    Print
-                  </button>
-                </div>
+            {/* Row 2: Price | Days Listed */}
+            <div className="flex items-center justify-between text-xs pt-1 border-t border-gray-200/50">
+              <div className="flex items-center gap-1.5 text-gray-500">
+                <DollarSign className="w-3.5 h-3.5" />
+                <span>Price:</span>
               </div>
-            ) : (
-              <p className="text-[10px] font-semibold text-red-400 text-center">Needs barcode - Click Fix Data</p>
+              <span className="font-bold text-green-600 text-sm">{formatCurrency(getDisplayPrice())}</span>
+            </div>
+
+            <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center gap-1.5 text-gray-500">
+                <Clock className="w-3.5 h-3.5" />
+                <span>Listed:</span>
+              </div>
+              <span className="text-gray-700">{formatDays(daysListed)}</span>
+            </div>
+
+            {/* Stale Item Warning */}
+            {isStaleItem && (
+              <div className="mt-2 px-2 py-1.5 bg-orange-500/10 backdrop-blur-sm border border-orange-200 rounded-lg">
+                <p className="text-[10px] font-semibold text-orange-700 text-center">
+                  STALE - Consider Relisting
+                </p>
+              </div>
             )}
           </div>
 
-          </div>
         </div>
 
         {/* BACK SIDE - Quick Edit Form */}
@@ -736,33 +625,65 @@ export const ClosetHanger: React.FC<ClosetHangerProps> = ({
                   />
                 </div>
 
-                {/* eBay Details Button - If item has eBay data */}
-                {item.ebayListingId && (
+                {/* Actions Menu - Available for all items */}
+                <div className="relative mt-2">
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
-                      setShowEbayDetails(true);
+                      setShowActionsMenu(!showActionsMenu);
                     }}
-                    className="w-full rounded bg-blue-600 hover:bg-blue-700 active:bg-blue-800 px-2 py-2 text-xs font-semibold text-white transition-colors flex items-center justify-center gap-1.5 mt-2 touch-manipulation"
-                    title="View complete eBay listing data"
+                    className="w-full rounded bg-blue-600 hover:bg-blue-700 active:bg-blue-800 px-2 py-2 text-xs font-semibold text-white transition-colors flex items-center justify-center gap-1.5 touch-manipulation"
+                    title="Item actions"
                   >
-                    <Info className="h-3 w-3" />
-                    View eBay Details
+                    <MoreVertical className="h-3 w-3" />
+                    Actions
                   </button>
-                )}
 
-                {/* Relist Item Button - If item has eBay data */}
-                {item.ebayListingId && (
-                  <button
-                    onClick={handleCreateRelisting}
-                    disabled={isCreatingRelisting}
-                    className="w-full rounded bg-orange-600 hover:bg-orange-700 active:bg-orange-800 disabled:bg-orange-800 px-2 py-2 text-xs font-semibold text-white transition-colors flex items-center justify-center gap-1.5 mt-2 touch-manipulation"
-                    title="Create a new relisting from eBay data"
-                  >
-                    <CopyIcon className="h-3 w-3" />
-                    {isCreatingRelisting ? 'Creating...' : 'Relist Item'}
-                  </button>
-                )}
+                  {/* Actions Dropdown */}
+                  {showActionsMenu && (
+                    <div className="absolute top-full left-0 right-0 mt-1 bg-gray-800 border border-gray-700 rounded shadow-lg z-10">
+                      {/* View eBay Details - Only for items imported from eBay */}
+                      {item.ebayListingId && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setShowEbayDetails(true);
+                            setShowActionsMenu(false);
+                          }}
+                          className="w-full px-3 py-2 text-left text-xs text-white hover:bg-gray-700 flex items-center gap-2 transition-colors border-b border-gray-700"
+                        >
+                          <Info className="h-3 w-3" />
+                          View eBay Details
+                        </button>
+                      )}
+
+                      {/* List on eBay - Available for all items */}
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setShowListToEbay(true);
+                          setShowActionsMenu(false);
+                        }}
+                        className="w-full px-3 py-2 text-left text-xs text-white hover:bg-gray-700 flex items-center gap-2 transition-colors border-b border-gray-700"
+                      >
+                        <Upload className="h-3 w-3" />
+                        List on eBay
+                      </button>
+
+                      {/* Relist Item - Only for items imported from eBay */}
+                      {item.ebayListingId && (
+                        <button
+                          onClick={handleCreateRelisting}
+                          disabled={isCreatingRelisting}
+                          className="w-full px-3 py-2 text-left text-xs text-white hover:bg-gray-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 transition-colors"
+                        >
+                          <CopyIcon className="h-3 w-3" />
+                          {isCreatingRelisting ? 'Creating...' : 'Relist Item'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
 
                 {/* Action Buttons - Larger touch targets for mobile */}
                 <div className="flex gap-1 mt-2 pt-2 border-t border-gray-700">
@@ -794,6 +715,15 @@ export const ClosetHanger: React.FC<ClosetHangerProps> = ({
         <EbayDetailsModal
           item={item}
           onClose={() => setShowEbayDetails(false)}
+        />
+      )}
+
+      {/* List to eBay Modal */}
+      {showListToEbay && (
+        <ListToEbayModal
+          item={item}
+          isOpen={showListToEbay}
+          onClose={() => setShowListToEbay(false)}
         />
       )}
     </div>

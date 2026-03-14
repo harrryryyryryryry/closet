@@ -273,22 +273,31 @@ export const database = {
 
       delete: () => {
         const constraints: QueryConstraint[] = [];
+        let directDocId: string | null = null;
 
         const builder = {
           eq: (field: string, value: any) => {
-            constraints.push(where(field, '==', value));
+            if (field === 'id') {
+              // Firestore document IDs are not fields — store separately for direct ref lookup
+              directDocId = value;
+            } else {
+              constraints.push(where(field, '==', value));
+            }
             return builder;
           },
           then: (resolve: any) => {
             (async () => {
               try {
-                const q = query(collection(db, tableName), ...constraints);
-                const snapshot = await getDocs(q);
-
-                for (const docSnap of snapshot.docs) {
-                  await deleteDoc(docSnap.ref);
+                if (directDocId) {
+                  // Fast path: delete by document ID directly (Firestore rules enforce ownership)
+                  await deleteDoc(doc(db, tableName, directDocId));
+                } else {
+                  const q = query(collection(db, tableName), ...constraints);
+                  const snapshot = await getDocs(q);
+                  for (const docSnap of snapshot.docs) {
+                    await deleteDoc(docSnap.ref);
+                  }
                 }
-
                 resolve({ data: null, error: null });
               } catch (error) {
                 resolve({ data: null, error });

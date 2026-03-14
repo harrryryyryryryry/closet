@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "sentry": {
+      "url": "https://mcp.sentry.dev/mcp",
+      "description": "Sentry MCP Server for issue tracking, error monitoring, and automated debugging with Seer AI"
+    }
+  }
+}

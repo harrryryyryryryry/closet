@@ -1,18 +1,118 @@
-rules_version='2'
+rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // Helper function to check if user is authenticated
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Helper function to check if user owns the resource
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Item collection - users can only access their own items
+    match /Item/{itemId} {
+      allow read: if isSignedIn() && resource.data.user_uuid == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.user_uuid == request.auth.uid;
+      allow update: if isSignedIn() && resource.data.user_uuid == request.auth.uid;
+      allow delete: if isSignedIn() && resource.data.user_uuid == request.auth.uid;
+    }
+
+    // ActivityLog collection - users can create and read their own logs
+    match /ActivityLog/{logId} {
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      // Activity logs should not be updated or deleted
+      allow update, delete: if false;
+    }
+
+    // OfferLog collection - users can create and read their own offer logs
+    match /OfferLog/{logId} {
+      allow read: if isSignedIn() && resource.data.user_uuid == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.user_uuid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // BarcodeEvents collection - users can create and read their own events
+    match /barcode_events/{eventId} {
+      allow read: if isSignedIn() && resource.data.user_uuid == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.user_uuid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // User profiles (if needed in future)
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow write: if isOwner(userId);
+
+      // Marketplace data subcollection - users can read/write their own marketplace sync data
+      match /marketplaceData/{syncDoc} {
+        allow read, write: if isOwner(userId);
+      }
+    }
+
+    // Marketplace data — written by saveMarketplaceSync Cloud Function (admin SDK bypasses rules)
+    // Doc ID is either the Firebase Auth UID (new) or a username string (old extension data)
+    match /marketplaceData/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn(); // Tightened: require auth (Cloud Function admin SDK bypasses this)
+    }
+
+    // Depop Cookies — no longer written to (OpenClaw bot approach doesn't need cookie storage)
+    match /depop_cookies/{userId} {
+      allow read: if isOwner(userId);
+      allow write: if false;
+    }
+
+    // Depop User Info
+    match /depop_user_info/{userId} {
+      allow read: if isOwner(userId);
+      allow write: if isOwner(userId);
+    }
+
+    // Listing Requests collection - for queuing items to list on marketplaces
+    match /listingRequests/{requestId} {
+      // Users can create listing requests for their own items
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      // Allow automation service to read/update
+      allow read, update: if true;
+      // Users can delete their own pending requests
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid && resource.data.status == 'pending';
+    }
+
+    // Sales collection - users can CRUD their own sales records
+    match /Sales/{saleId} {
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    // Sync Status collection - for background job completion tracking
+    // Written by Cloud Functions (admin SDK), read by users to monitor sync progress
+    match /sync_status/{statusId} {
+      // Users can read status docs that belong to them
+      // Doc ID format: ebay_quantities_{userId}
+      // Allow read if doc ID matches pattern OR if userId field matches (for existing docs)
+      allow read: if isSignedIn() &&
+        (statusId == 'ebay_quantities_' + request.auth.uid ||
+         (resource != null && resource.data.userId == request.auth.uid));
+      // Cloud Functions write with admin SDK (bypasses rules)
+      // But define rule for security: only allow if userId matches (won't be used by functions)
+      allow write: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+    }
+
+    // Scan sessions — per-user doc, syncs across devices in real time
+    match /scanSessions/{userId} {
+      allow read, write: if isOwner(userId);
+    }
+
+    // Deny all other collections by default
     match /{document=**} {
-      // This rule allows anyone with your database reference to view, edit,
-      // and delete all data in your database. It is useful for getting
-      // started, but it is configured to expire after 30 days because it
-      // leaves your app open to attackers. At that time, all client
-      // requests to your database will be denied.
-      //
-      // Make sure to write security rules for your app before that time, or
-      // else all client requests to your database will be denied until you
-      // update your rules.
-      allow read, write: if request.time < timestamp.date(2025, 12, 25);
+      allow read, write: if false;
     }
   }
 }

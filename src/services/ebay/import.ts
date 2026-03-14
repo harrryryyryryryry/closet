@@ -3,6 +3,91 @@ import { ebayService } from '../ebayService';
 import { database } from '../../lib/database/client';
 import { generateBarcode } from '../barcodes';
 
+// Jersey chest size → letter mapping (user's sizing standard)
+export const JERSEY_SIZE_MAP: Record<number, string> = {
+  40: 'S', 42: 'S',
+  44: 'M', 46: 'M', 48: 'M', 50: 'M',
+  52: 'L', 54: 'XL',
+  56: '2XL', 58: '2XL',
+  60: '3XL', 62: '3XL',
+  64: '4XL',
+};
+
+const WORD_SIZE_MAP: Record<string, string> = {
+  'small': 'S', 'medium': 'M', 'large': 'L',
+  'x-large': 'XL', 'xlarge': 'XL', 'x large': 'XL',
+  'xx-large': 'XXL', 'xxlarge': 'XXL', 'xx large': 'XXL',
+  'xxx-large': 'XXXL', '2x-large': '2XL', '2xl': '2XL',
+  '3xl': '3XL', '4xl': '4XL', 'xxl': 'XXL', 'xxxl': 'XXXL',
+};
+
+// Normalize a raw size string — "50-M", "L", "XL", etc.
+export function normalizeSize(raw: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  // Already combined: "50-M", "52/L", "54 XL"
+  const combinedMatch = trimmed.match(/^(\d+)[\s\-\/]+([a-z0-9]+)$/i);
+  if (combinedMatch) {
+    const num = parseInt(combinedMatch[1], 10);
+    return `${num}-${JERSEY_SIZE_MAP[num] || combinedMatch[2].toUpperCase()}`;
+  }
+  // Pure number
+  const numericMatch = trimmed.match(/^(\d+)$/);
+  if (numericMatch) {
+    const num = parseInt(numericMatch[1], 10);
+    const letter = JERSEY_SIZE_MAP[num];
+    return letter ? `${num}-${letter}` : trimmed;
+  }
+  const lower = trimmed.toLowerCase();
+  if (WORD_SIZE_MAP[lower]) return WORD_SIZE_MAP[lower];
+  return trimmed.toUpperCase();
+}
+
+export function extractSizeFromTitle(title: string): string {
+  // 1. Letter then number: "XL (54)", "L 52", "Men's XL 54"
+  const letterNumMatch = title.match(
+    /\b(xxl|2xl|3xl|4xl|xl|xs|xxs|large|medium|small|[lm])\s*[\s\(\/]\s*(\d{2})\b/i
+  );
+  if (letterNumMatch) {
+    const num = parseInt(letterNumMatch[2], 10);
+    return `${num}-${JERSEY_SIZE_MAP[num] || letterNumMatch[1].toUpperCase()}`;
+  }
+
+  // 2. Number then letter/word: "Size 52 Large", "50 Medium", "52-L"
+  const numLetterMatch = title.match(
+    /\b(?:size\s+)?(\d{2})\s*[-\/]?\s*(xxl|2xl|3xl|4xl|xl|xs|xxs|large|medium|small|[lm])\b/i
+  );
+  if (numLetterMatch) {
+    const num = parseInt(numLetterMatch[1], 10);
+    return `${num}-${JERSEY_SIZE_MAP[num] || numLetterMatch[2].toUpperCase()}`;
+  }
+
+  // 3. Pure jersey number: "Blue 50", "Blue 52"
+  const pureNumMatch = title.match(/\b(\d{2})\b/);
+  if (pureNumMatch) {
+    const num = parseInt(pureNumMatch[1], 10);
+    if (JERSEY_SIZE_MAP[num]) return `${num}-${JERSEY_SIZE_MAP[num]}`;
+  }
+
+  // 4. Explicit "Men's SIZE" — avoids matching the bare 's' in "Men's"
+  const mensMatch = title.match(
+    /\bmen'?s\s+(xxl|2xl|3xl|4xl|xl|xs|xxs|large|medium|small|[lm])\b/i
+  );
+  if (mensMatch) return normalizeSize(mensMatch[1]);
+
+  // 5. Word sizes
+  const wordMatch = title.match(
+    /\b(xxl|2xl|3xl|4xl|xl|xs|xxs|large|medium|small|x-large|xx-large)\b/i
+  );
+  if (wordMatch) return normalizeSize(wordMatch[1]);
+
+  // 6. Standalone L or M — negative lookbehind for possessives ("Men's", "King's")
+  const letterMatch = title.match(/(?<!['\w])\b([lm])\b(?!')/i);
+  if (letterMatch) return letterMatch[1].toUpperCase();
+
+  return '';
+}
+
 /**
  * Fetch ALL eBay listings via Trading API Cloud Function
  * Uses getAllListings which returns ALL listings (not just managed inventory)
@@ -25,30 +110,82 @@ export async function fetchEbayListings(_userId: string): Promise<EbayListing[]>
   }
 
   // Map the Trading API listing format to the EbayListing type
-  // Cloud Function returns FULL data including descriptions, all images, item specifics
+  // Cloud Function returns FULL data including descriptions, all images, item specifics, shipping, returns, etc.
   const mappedListings: EbayListing[] = result.listings.map((listing: any) => ({
+    // Basic fields
     itemId: listing.itemId,
     title: listing.title,
+    subtitle: listing.subtitle || undefined,
     price: listing.currentPrice,
     currency: listing.currency || 'USD',
     imageUrl: listing.pictureURL || listing.pictureURLs?.[0] || '',
     listingUrl: listing.viewItemURL,
     quantity: listing.quantity,
+    quantitySold: listing.quantitySold || undefined,
     format: listing.listingType || 'FixedPrice',
     categoryName: listing.primaryCategoryName || '',
+
     // Extended fields - FULL DATA from Cloud Function
     description: listing.description || '', // Full description (truncated if >5000 chars in Cloud Function)
     condition: listing.condition || '',
     conditionID: listing.conditionID || '',
+    conditionDescription: listing.conditionDescription || undefined,
     primaryCategoryID: listing.primaryCategoryID || '',
     primaryCategoryName: listing.primaryCategoryName || '',
+
     // ALL item specifics from eBay (Brand, Size, Color, Material, etc.)
     itemSpecifics: listing.itemSpecifics || {},
     pictureURLs: listing.pictureURLs || [], // ALL images for relisting
+
+    // CRITICAL for relisting - new fields from enhanced Cloud Function
+    shippingInfo: listing.shippingInfo || undefined,
+    returnPolicy: listing.returnPolicy || undefined,
+    paymentMethods: listing.paymentMethods || undefined,
+    buyerRequirements: listing.buyerRequirements || undefined,
+    itemLocation: listing.itemLocation || undefined,
+    endTime: listing.endTime || undefined,
+
+    // Product Identifiers
+    upc: listing.upc || undefined,
+    ean: listing.ean || undefined,
+    isbn: listing.isbn || undefined,
+    mpn: listing.mpn || undefined,
+    brand: listing.brand || undefined,
+    manufacturer: listing.manufacturer || undefined,
+
+    // Best offer settings
+    bestOfferEnabled: listing.bestOfferEnabled || undefined,
+    autoAcceptPrice: listing.autoAcceptPrice || undefined,
+    autoDeclinePrice: listing.autoDeclinePrice || undefined,
+
+    // Auction details
+    reservePrice: listing.reservePrice || undefined,
+    hasReservePrice: listing.hasReservePrice || undefined,
+
+    // Seller metadata
+    sellerNotes: listing.sellerNotes || undefined,
+    listingStatus: listing.listingStatus || undefined,
+
+    // Engagement metrics
+    watchCount: listing.watchCount || undefined,
+    hitCount: listing.hitCount || undefined,
+
+    // Tax and billing details
+    salesTaxIncluded: listing.salesTaxIncluded || undefined,
+
+    // Bidding details
+    biddingDetails: listing.biddingDetails || undefined,
+    highestBidderUserID: listing.highestBidderUserID || undefined,
   }));
 
-  console.log('[fetchEbayListings] Mapped', mappedListings.length, 'listings');
-  return mappedListings;
+  // Filter out sold-out items (quantity - quantitySold <= 0)
+  const availableListings = mappedListings.filter((listing) => {
+    const remaining = (listing.quantity || 0) - (listing.quantitySold || 0);
+    return remaining > 0;
+  });
+
+  console.log('[fetchEbayListings] Mapped', mappedListings.length, 'listings,', availableListings.length, 'available (filtered out', mappedListings.length - availableListings.length, 'sold out)');
+  return availableListings;
 }
 
 /**
@@ -65,6 +202,14 @@ export async function importEbayItems(userId: string, listings: EbayListing[]): 
   for (const listing of listings) {
     try {
       console.log('[importEbayItems] Processing listing:', listing.itemId, listing.title);
+
+      // Skip sold-out items
+      const remaining = (listing.quantity || 0) - (listing.quantitySold || 0);
+      if (remaining <= 0) {
+        console.log('[importEbayItems] Skipping sold-out listing:', listing.itemId, `(qty: ${listing.quantity}, sold: ${listing.quantitySold})`);
+        skipped.push(listing.itemId);
+        continue;
+      }
 
       // Check if item already exists by ebayListingId
       const existingResult = await new Promise<{ data: any[]; error: any }>((resolve) => {
@@ -92,66 +237,67 @@ export async function importEbayItems(userId: string, listings: EbayListing[]): 
       const barcode = await generateBarcode(userId, database);
       console.log('[importEbayItems] Generated barcode:', barcode);
 
-      // Create Item document in Firestore with COMPLETE eBay data for relisting
+      // Helper function to remove undefined values (Firestore rejects undefined)
+      const removeUndefined = (obj: any) => {
+        return Object.fromEntries(
+          Object.entries(obj).filter(([_, value]) => value !== undefined)
+        );
+      };
+
+      // Keyword detection for gym auto-assignment
+      const detectGymFromTitle = (title: string): string[] => {
+        const titleLower = title.toLowerCase();
+        const tags: string[] = [];
+
+        if (titleLower.includes('hoodie') || titleLower.includes('sweatshirt')) {
+          tags.push('Hoodie');
+        } else if (titleLower.includes('pullover') || titleLower.includes('jacket')) {
+          tags.push('Pullover/Jackets');
+        } else if (titleLower.includes('t-shirt') || titleLower.includes('tee') || titleLower.includes('shirt')) {
+          tags.push('T-shirts');
+        }
+
+        return tags.length > 0 ? tags : ['T-shirts']; // Default to T-shirts gym
+      };
+
+      // Simplified itemData - store only SKU, price, title, image
+      // Full details will be fetched from eBay API when relisting
       const itemData = {
         user_uuid: userId,
         sku: listing.itemId,
         title: listing.title,
         description: listing.title,
-        imageUrls: listing.pictureURLs || (listing.imageUrl ? [listing.imageUrl] : []), // All images, not just primary
+        imageUrls: listing.imageUrl ? [listing.imageUrl] : [],
         manualPriceCents: Math.round(listing.price * 100),
         purchasePriceCents: 0,
-        status: 'IN_STOCK',
+        status: 'Active',
 
-        // === PRIMARY eBay IDENTIFIERS ===
-        ebayListingId: listing.itemId, // Unique identifier for deduplication
-        ebayItemId: listing.itemId, // Alias
-        ebaySku: listing.itemId,
+        // eBay SKU for future API lookups
+        ebayListingId: listing.itemId,
+        ebayUrl: listing.listingUrl, // eBay listing URL for quick access
 
-        // === COMPLETE eBay LISTING DATA ===
-        ebayFullTitle: listing.title, // Original title
-        ebayFullDescription: listing.description || '', // COMPLETE description for relisting
-        ebayCondition: listing.condition || 'Not Specified',
-        ebayConditionID: listing.conditionID || '',
-        ebayListingType: listing.format || 'FixedPriceItem',
-
-        // === PRICING ===
-        ebayPrice: listing.price,
-        ebayCurrency: listing.currency || 'USD',
+        // eBay Quantity tracking
         ebayQuantity: listing.quantity || 1,
+        ebayQuantitySold: listing.quantitySold || 0,
 
-        // === CATEGORY & TAXONOMY ===
-        ebayCategoryID: listing.primaryCategoryID || '',
-        ebayCategoryName: listing.primaryCategoryName || listing.categoryName || '',
-
-        // === ITEM SPECIFICS (Brand, Size, Color, Material, etc.) ===
-        ebayItemSpecifics: listing.itemSpecifics || {}, // ALL structured attributes
-
-        // === IMAGES (ALL of them for perfect relisting) ===
-        ebayAllImages: listing.pictureURLs || [], // ALL images from eBay
-        ebayPrimaryImage: listing.imageUrl || listing.pictureURLs?.[0] || '',
-
-        // === LEGACY FIELDS (keeping for backward compatibility) ===
-        ebayUrl: listing.listingUrl,
-        ebayFormat: listing.format || 'FixedPriceItem',
-        ebayCategory: listing.primaryCategoryName || listing.categoryName || '',
-        ebayPictureURLs: listing.pictureURLs || [],
+        // Gym assignment via keyword detection
+        normalizedTags: detectGymFromTitle(listing.title),
 
         // Standard fields
-        marketplace: 'ebay',
-        listingPlatforms: 'eBay',
-        // Extract brand/size from item specifics
-        brand: listing.itemSpecifics?.Brand ?
-          (typeof listing.itemSpecifics.Brand === 'string' ? listing.itemSpecifics.Brand : listing.itemSpecifics.Brand[0]) :
-          'Unknown',
-        size: listing.itemSpecifics?.Size ?
-          (typeof listing.itemSpecifics.Size === 'string' ? listing.itemSpecifics.Size : listing.itemSpecifics.Size[0]) :
-          '',
-        normalizedTags: ['T-shirts'], // Valid tag so items show in T-shirts gym
         barcode: barcode,
         category: 'Clothing',
-        notes: 'Hanger: None. Imported from eBay',
-        conditionNotes: listing.condition || '',
+        marketplace: 'ebay',
+        listingPlatforms: 'eBay',
+        brand: (listing.itemSpecifics?.['Brand'] as string) || 'Unknown',
+        size: normalizeSize(
+          (listing.itemSpecifics?.['Size'] as string) ||
+          (listing.itemSpecifics?.['Jersey Size'] as string) ||
+          extractSizeFromTitle(listing.title)
+        ),
+        ebayItemSpecifics: listing.itemSpecifics && Object.keys(listing.itemSpecifics).length > 0
+          ? listing.itemSpecifics
+          : undefined,
+        notes: 'Imported from eBay',
         purchaseDate: new Date().toISOString(),
         soldDate: null,
         soldPriceCents: null,
@@ -159,11 +305,14 @@ export async function importEbayItems(userId: string, listings: EbayListing[]): 
 
       console.log('[importEbayItems] Inserting item to Firestore...');
 
+      // Remove undefined values before inserting (Firestore rejects undefined)
+      const cleanedItemData = removeUndefined(itemData);
+
       // Insert item using proper promise pattern
       const insertResult = await new Promise<{ data: any; error: any }>((resolve) => {
         database
           .from('Item')
-          .insert([itemData])
+          .insert([cleanedItemData])
           .select()
           .then(resolve);
       });

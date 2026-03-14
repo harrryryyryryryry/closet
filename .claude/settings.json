@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(wait)",
+      "Read(//c/Users/mickk/**)",
+      "Bash(git add:*)"
+    ]
+  }
+}

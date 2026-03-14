@@ -47,6 +47,57 @@
         { "fieldPath": "status", "order": "ASCENDING" },
         { "fieldPath": "createdAt", "order": "DESCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "OfferLog",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_uuid", "order": "ASCENDING" },
+        { "fieldPath": "timestamp", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "OfferLog",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_uuid", "order": "ASCENDING" },
+        { "fieldPath": "success", "order": "ASCENDING" },
+        { "fieldPath": "timestamp", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "Item",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_uuid", "order": "ASCENDING" },
+        { "fieldPath": "lastScannedDate", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "Item",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_uuid", "order": "ASCENDING" },
+        { "fieldPath": "verificationStatus", "order": "ASCENDING" },
+        { "fieldPath": "lastScannedDate", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "Item",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_uuid", "order": "ASCENDING" },
+        { "fieldPath": "lastCheckInDate", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "ActivityLog",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "userId", "order": "ASCENDING" },
+        { "fieldPath": "activityType", "order": "ASCENDING" },
+        { "fieldPath": "timestamp", "order": "DESCENDING" }
+      ]
     }
   ],
   "fieldOverrides": []

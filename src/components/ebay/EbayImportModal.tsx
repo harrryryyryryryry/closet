@@ -5,6 +5,9 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { useItemStore } from '../../store/useItemStore';
 import { useEbayStore } from '../../store/useEbayStore';
 import { ebayService, ListingPreview } from '../../services/ebayService';
+import { fetchEbayListings, importEbayItems } from '../../services/ebay/import';
+import { getFirestore, doc, getDoc, collection, query, where, getDocs, deleteDoc } from 'firebase/firestore';
+import { app } from '../../lib/firebase/client';
 import { ShoppingBag, Check, Loader2, Trash2, Download, RefreshCw } from 'lucide-react';
 
 interface EbayImportModalProps {
@@ -57,6 +60,22 @@ export const EbayImportModal = ({ open, onClose }: EbayImportModalProps) => {
       autoLoadRef.current = false;
     };
   }, []);
+
+  // Suppression list - eBay IDs the user explicitly deleted (should not be auto-reimported)
+  const [suppressedIds, setSuppressedIds] = useState<Set<string>>(new Set());
+
+  // Load suppression list from Firestore when modal opens
+  useEffect(() => {
+    if (!open || !user) return;
+    const db = getFirestore(app);
+    getDoc(doc(db, 'importSuppressions', user.id)).then(snap => {
+      if (snap.exists()) {
+        const ids: string[] = snap.data().ids || [];
+        setSuppressedIds(new Set(ids));
+        console.log(`[EbayImportModal] Loaded ${ids.length} suppressed eBay IDs`);
+      }
+    }).catch(err => console.warn('[EbayImportModal] Failed to load suppressions:', err));
+  }, [open, user]);
 
   // Track which eBay items are already imported
   const existingEbayIds = useMemo(() => {
@@ -189,7 +208,7 @@ export const EbayImportModal = ({ open, onClose }: EbayImportModalProps) => {
   };
 
   const handleSelectAll = () => {
-    const availableIds = listings
+    const availableIds = inStockListings
       .filter(l => !existingEbayIds.has(l.itemId))
       .map(l => l.itemId);
 
@@ -246,6 +265,49 @@ export const EbayImportModal = ({ open, onClose }: EbayImportModalProps) => {
     }
   };
 
+  // Delete items imported in the last hour (undo accidental import)
+  const handleDeleteRecentImports = async () => {
+    if (!user) return;
+    if (!confirm('Delete all eBay items imported in the last hour? Use this to undo an accidental import.')) return;
+
+    setDeleting(true);
+    setStatusMessage('Finding recently imported items...');
+    try {
+      const db = getFirestore(app);
+      const cutoff = new Date(Date.now() - 60 * 60 * 1000); // 1 hour ago
+
+      // Query items created recently that have an ebayListingId (eBay imports)
+      const q = query(
+        collection(db, 'Item'),
+        where('user_uuid', '==', user.id),
+        where('marketplace', '==', 'ebay'),
+        where('createdAt', '>=', cutoff.toISOString())
+      );
+
+      const snap = await getDocs(q);
+      if (!mountedRef.current) return;
+
+      if (snap.empty) {
+        setStatusMessage('No recent eBay imports found in the last hour');
+        return;
+      }
+
+      setStatusMessage(`Deleting ${snap.size} recently imported items...`);
+      await Promise.all(snap.docs.map(d => deleteDoc(d.ref)));
+
+      if (!mountedRef.current) return;
+      setStatusMessage(`Deleted ${snap.size} recently imported eBay items`);
+      await useItemStore.getState().initializeStore();
+    } catch (error) {
+      console.error('[EbayImportModal] Delete recent imports failed:', error);
+      if (mountedRef.current) {
+        setStatusMessage('Failed — try deleting items manually from the closet');
+      }
+    } finally {
+      if (mountedRef.current) setDeleting(false);
+    }
+  };
+
   // Delete BROKEN items (empty titles from failed imports)
   const handleDeleteBroken = async () => {
     if (!confirm('Delete all broken items (items with empty titles from failed imports)?')) return;
@@ -269,7 +331,7 @@ export const EbayImportModal = ({ open, onClose }: EbayImportModalProps) => {
     }
   };
 
-  // IMPORT ALL: Server-side page-by-page import with progress
+  // IMPORT ALL: Frontend-controlled import that respects the suppression list
   const handleImportAll = async (deleteFirst: boolean = false) => {
     if (deleteFirst && !confirm('DELETE all items and import fresh from eBay?')) return;
     if (!user) return;
@@ -284,30 +346,42 @@ export const EbayImportModal = ({ open, onClose }: EbayImportModalProps) => {
         if (!mountedRef.current) return;
       }
 
-      let page = 1;
-      let totalPages = 1;
+      setStatusMessage('Fetching eBay listings...');
+      const allListings = await fetchEbayListings(user.id);
+      if (!mountedRef.current) return;
+
+      // Filter out suppressed IDs (items the user deliberately deleted)
+      const currentSuppressed = suppressedIds;
+      const toImport = allListings.filter(l => !currentSuppressed.has(l.itemId));
+      const suppressedCount = allListings.length - toImport.length;
+
+      console.log(`[Import All] ${allListings.length} listings, ${suppressedCount} suppressed, ${toImport.length} to import`);
+
+      if (toImport.length === 0) {
+        setStatusMessage('Nothing new to import (all listings already in inventory or suppressed)');
+        return;
+      }
+
+      setStatusMessage(`Importing ${toImport.length} listings${suppressedCount > 0 ? ` (skipping ${suppressedCount} deleted items)` : ''}...`);
+      setImportProgress({ current: 0, total: toImport.length });
+
+      // Import in batches of 10
+      const batchSize = 10;
       let totalImported = 0;
       let totalSkipped = 0;
-      let hasMorePages = true;
 
-      while (hasMorePages && mountedRef.current) {
-        setStatusMessage(`Importing page ${page}${totalPages > 1 ? ` of ${totalPages}` : ''}...`);
-        setImportProgress({ current: page, total: totalPages || page });
-
-        const result = await ebayService.importPage(page, 200);
+      for (let i = 0; i < toImport.length; i += batchSize) {
         if (!mountedRef.current) return;
-
-        totalPages = result.totalPages;
-        totalImported += result.imported;
-        totalSkipped += result.skipped;
-        hasMorePages = result.hasMoreItems;
-
-        setImportProgress({ current: page, total: totalPages });
-        page++;
+        const batch = toImport.slice(i, i + batchSize);
+        const result = await importEbayItems(user.id, batch);
+        totalImported += result.imported.length;
+        totalSkipped += result.skipped.length;
+        setImportProgress({ current: Math.min(i + batchSize, toImport.length), total: toImport.length });
+        setStatusMessage(`Importing... ${Math.min(i + batchSize, toImport.length)}/${toImport.length}`);
       }
 
       if (mountedRef.current) {
-        setStatusMessage(`Done! Imported ${totalImported} items (${totalSkipped} skipped)`);
+        setStatusMessage(`Done! Imported ${totalImported} items (${totalSkipped} already existed${suppressedCount > 0 ? `, ${suppressedCount} skipped — previously deleted` : ''})`);
       }
       await useItemStore.getState().initializeStore();
 
@@ -387,8 +461,16 @@ export const EbayImportModal = ({ open, onClose }: EbayImportModalProps) => {
     }
   };
 
-  const availableCount = listings.filter(l => !existingEbayIds.has(l.itemId)).length;
-  const alreadyImportedCount = listings.length - availableCount;
+  // Filter out zero-quantity and sold-out listings as a client-side safety net
+  // Note: can't use || fallback — quantity=0 is falsy but valid
+  const inStockListings = listings.filter(l => {
+    const qty = typeof l.quantity === 'number' ? l.quantity : 1;
+    const sold = typeof (l as any).quantitySold === 'number' ? (l as any).quantitySold : 0;
+    return qty > 0 && qty - sold > 0;
+  });
+
+  const availableCount = inStockListings.filter(l => !existingEbayIds.has(l.itemId)).length;
+  const alreadyImportedCount = inStockListings.length - availableCount;
 
   return (
     <Modal
@@ -454,6 +536,20 @@ export const EbayImportModal = ({ open, onClose }: EbayImportModalProps) => {
           >
             <Trash2 className="mr-2 h-4 w-4" />
             Delete All Items
+          </Button>
+
+          <Button
+            onClick={handleDeleteRecentImports}
+            variant="secondary"
+            disabled={deleting || importing}
+            className="col-span-2 bg-orange-500 hover:bg-orange-600 text-white"
+          >
+            {deleting ? (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            ) : (
+              <Trash2 className="mr-2 h-4 w-4" />
+            )}
+            ↩ Undo Recent Import (Last Hour)
           </Button>
 
           <Button
@@ -534,9 +630,9 @@ export const EbayImportModal = ({ open, onClose }: EbayImportModalProps) => {
                 )}
               </p>
               <p className="text-sm text-gray-400">
-                {listings.length > 0 && (
+                {inStockListings.length > 0 && (
                   <>
-                    Loaded {listings.length} of {totalCount} • {availableCount} new
+                    Loaded {inStockListings.length} in-stock • {availableCount} new
                     {alreadyImportedCount > 0 && ` • ${alreadyImportedCount} already imported`}
                     {selectedIds.size > 0 && ` • ${selectedIds.size} selected`}
                   </>
@@ -565,12 +661,12 @@ export const EbayImportModal = ({ open, onClose }: EbayImportModalProps) => {
         )}
 
         {/* Listings Grid */}
-        {listings.length > 0 && (
+        {inStockListings.length > 0 && (
           <div
             ref={scrollContainerRef}
             className="max-h-[400px] space-y-2 overflow-y-auto pr-2"
           >
-            {listings.map((listing) => {
+            {inStockListings.map((listing) => {
               const isImported = existingEbayIds.has(listing.itemId);
               const isSelected = selectedIds.has(listing.itemId);
 
@@ -650,7 +746,7 @@ export const EbayImportModal = ({ open, onClose }: EbayImportModalProps) => {
         )}
 
         {/* First Page Loading */}
-        {isLoadingPage && listings.length === 0 && !isLoadingCount && (
+        {isLoadingPage && inStockListings.length === 0 && !isLoadingCount && (
           <div className="flex items-center justify-center py-8">
             <Loader2 className="h-6 w-6 animate-spin text-purple-400 mr-3" />
             <span className="text-gray-400">Loading listings...</span>

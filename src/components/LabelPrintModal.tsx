@@ -42,11 +42,20 @@ export const LabelPrintModal = ({ item, open, onClose, userId }: LabelPrintModal
   const totalUnits = segments.reduce((sum, segment) => sum + segment.width, 0);
   const moduleWidth = totalUnits ? previewWidth / totalUnits : 2;
 
-  // Generate QR code URL for this item
+  // Generate QR code URL - prioritize eBay URL, fallback to barcode
   const qrCodeUrl = useMemo(() => {
-    if (!item?.id) return null;
+    if (!item) return null;
+    // If item has eBay URL, encode that in the QR code so scanning takes you to eBay
+    if (item.ebayUrl) {
+      return `https://chart.googleapis.com/chart?chs=150x150&cht=qr&chl=${encodeURIComponent(item.ebayUrl)}`;
+    }
+    // Otherwise use the barcode
+    if (item.barcode) {
+      return `https://chart.googleapis.com/chart?chs=150x150&cht=qr&chl=${encodeURIComponent(item.barcode)}`;
+    }
+    // Fallback to item detail page
     return generateQRCodeUrl(item.id, 150);
-  }, [item?.id]);
+  }, [item?.id, item?.ebayUrl, item?.barcode]);
 
   const handlePrint = async () => {
     if (!labelRef.current || !item?.barcode) return;
@@ -111,6 +120,17 @@ export const LabelPrintModal = ({ item, open, onClose, userId }: LabelPrintModal
             </span>
           </div>
 
+          {/* Item Image */}
+          {item.imageUrl && (
+            <div className="mt-2 flex items-center justify-center bg-white p-2">
+              <img
+                src={item.imageUrl}
+                alt={item.name}
+                className="max-h-32 max-w-full object-contain"
+              />
+            </div>
+          )}
+
           {/* Barcode Section */}
           <div className="mt-2 flex items-center justify-center bg-white p-2">
             {item.barcode && segments.length > 0 ? (
@@ -151,7 +171,15 @@ export const LabelPrintModal = ({ item, open, onClose, userId }: LabelPrintModal
                   crossOrigin="anonymous"
                 />
               </div>
-              <p className="mt-1 text-center text-xs text-gray-600">Scan to view item details</p>
+              <p className="mt-1 text-center text-xs text-gray-600">
+                {item.ebayUrl ? 'Scan to view eBay listing' : item.barcode ? 'Scan for barcode' : 'Scan to view item details'}
+              </p>
+              {/* Display eBay URL */}
+              {item.ebayUrl && (
+                <p className="mt-1 text-center text-xs text-blue-600 break-all">
+                  {item.ebayUrl}
+                </p>
+              )}
             </div>
           )}
         </div>

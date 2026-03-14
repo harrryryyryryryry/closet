@@ -340,13 +340,14 @@ export const EbayIntegrationPage: React.FC = () => {
   return (
     <div className="min-h-screen bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900 p-6">
       <div className="max-w-7xl mx-auto">
-        <ConnectionHeader
-          isConnected={isConnected}
-          isLoading={isLoading}
-          ebayUsername={status?.ebayUsername || null}
-          onConnect={connect}
-          onDisconnect={disconnect}
-        />
+          <>
+            <ConnectionHeader
+              isConnected={isConnected}
+              isLoading={isLoading}
+              ebayUsername={status?.ebayUsername || null}
+              onConnect={connect}
+              onDisconnect={disconnect}
+            />
 
         {isConnected ? (
           <>
@@ -406,18 +407,19 @@ export const EbayIntegrationPage: React.FC = () => {
           <NotConnectedState onConnect={connect} />
         )}
 
-        <EbayImportModal
-          open={showImportModal}
-          onClose={() => {
-            console.log('[DEBUG] Closing modal');
-            setShowImportModal(false);
-          }}
-        />
+            <EbayImportModal
+              open={showImportModal}
+              onClose={() => {
+                console.log('[DEBUG] Closing modal');
+                setShowImportModal(false);
+              }}
+            />
 
-        {/* Debug: Show modal state */}
-        <div className="fixed bottom-4 right-4 bg-black/80 text-white px-4 py-2 rounded text-xs z-[100]">
-          Modal State: {showImportModal ? 'OPEN' : 'CLOSED'}
-        </div>
+            {/* Debug: Show modal state */}
+            <div className="fixed bottom-4 right-4 bg-black/80 text-white px-4 py-2 rounded text-xs z-[100]">
+              Modal State: {showImportModal ? 'OPEN' : 'CLOSED'}
+            </div>
+          </>
       </div>
     </div>
   );

@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Depop Pricing Debug</title>
+  <style>
+    body { font-family: monospace; padding: 20px; background: #1a1a1a; color: #fff; }
+    pre { background: #2a2a2a; padding: 15px; border-radius: 5px; overflow-x: auto; }
+    .listing { background: #333; margin: 10px 0; padding: 15px; border-radius: 5px; }
+    h3 { color: #4CAF50; }
+  </style>
+</head>
+<body>
+  <h1>Depop Pricing Structure Debug</h1>
+  <p>This will show you the exact price data structure from your saved Depop listings.</p>
+  <div id="output"></div>
+
+  <script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js';
+    import { getFirestore, collection, getDocs } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js';
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyB3jOX9TbDxQtFq9SWBCRCE-EvF7_hpyYw",
+      authDomain: "closet-da8f2.firebaseapp.com",
+      projectId: "closet-da8f2",
+      storageBucket: "closet-da8f2.firebasestorage.app",
+      messagingSenderId: "473275130362",
+      appId: "1:473275130362:web:65ec927487951c1116c443"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const db = getFirestore(app);
+    const output = document.getElementById('output');
+
+    try {
+      const snapshot = await getDocs(collection(db, 'marketplaceData'));
+
+      if (snapshot.empty) {
+        output.innerHTML = '<p style="color:red">No marketplaceData found</p>';
+      } else {
+        snapshot.forEach((doc) => {
+          const data = doc.data();
+          const username = doc.id;
+          const listings = data.listings || [];
+
+          output.innerHTML += `<h2>@${username} - ${listings.length} listings</h2>`;
+
+          listings.slice(0, 5).forEach((listing, i) => {
+            output.innerHTML += `
+              <div class="listing">
+                <h3>Listing ${i + 1}: ${listing.description || listing.title || 'No description'}</h3>
+                <pre><strong>ID:</strong> ${listing.id}</pre>
+                <pre><strong>Full Pricing Object:</strong>\n${JSON.stringify(listing.pricing, null, 2)}</pre>
+                <pre><strong>Legacy Price Field:</strong>\n${JSON.stringify(listing.price, null, 2)}</pre>
+                <pre><strong>All Keys:</strong> ${Object.keys(listing).join(', ')}</pre>
+              </div>
+            `;
+          });
+        });
+      }
+    } catch (error) {
+      output.innerHTML = `<p style="color:red">Error: ${error.message}</p>`;
+    }
+  </script>
+</body>
+</html>

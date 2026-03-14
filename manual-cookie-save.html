@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Manual Depop Cookie Save</title>
+  <style>
+    body { font-family: Arial; padding: 20px; background: #1a1a1a; color: #fff; }
+    button { padding: 15px 30px; font-size: 16px; cursor: pointer; background: #4CAF50; color: white; border: none; border-radius: 5px; margin: 10px; }
+    button:hover { background: #45a049; }
+    .info { background: #333; padding: 15px; border-radius: 5px; margin: 10px 0; }
+    .success { background: #2d5016; border: 1px solid #4CAF50; }
+    .error { background: #501616; border: 1px solid #f44336; }
+  </style>
+</head>
+<body>
+  <h1>🍪 Manual Depop Cookie Save</h1>
+
+  <div class="info">
+    <p><strong>Instructions:</strong></p>
+    <ol>
+      <li>Make sure you're logged into Depop in another tab</li>
+      <li>Click the button below to capture and save cookies</li>
+      <li>Cookies will be saved to Firestore for the automation</li>
+    </ol>
+  </div>
+
+  <button onclick="saveCookies()">💾 Capture & Save Depop Cookies</button>
+
+  <div id="status"></div>
+
+  <script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js';
+    import { getFirestore, doc, setDoc } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js';
+    import { getAuth, signInAnonymously } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js';
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyB3jOX9TbDxQtFq9SWBCRCE-EvF7_hpyYw",
+      authDomain: "closet-da8f2.firebaseapp.com",
+      projectId: "closet-da8f2",
+      storageBucket: "closet-da8f2.firebasestorage.app",
+      messagingSenderId: "473275130362",
+      appId: "1:473275130362:web:65ec927487951c1116c443"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const db = getFirestore(app);
+    const auth = getAuth(app);
+
+    // Sign in anonymously to access Firestore
+    await signInAnonymously(auth);
+
+    window.saveCookies = async function() {
+      const status = document.getElementById('status');
+      status.innerHTML = '<div class="info">⏳ Fetching Depop cookies...</div>';
+
+      try {
+        // Open Depop in iframe to get cookies
+        const iframe = document.createElement('iframe');
+        iframe.src = 'https://www.depop.com/';
+        iframe.style.display = 'none';
+        document.body.appendChild(iframe);
+
+        // Wait for iframe to load
+        await new Promise((resolve) => {
+          iframe.onload = resolve;
+          setTimeout(resolve, 2000);
+        });
+
+        // Note: document.cookie only works for same-origin
+        // For cross-origin, we need the extension or manual input
+        status.innerHTML = '<div class="error">❌ Cannot access Depop cookies from this page (cross-origin restriction)</div>';
+        status.innerHTML += '<div class="info"><strong>Alternative Method:</strong><br>1. Visit <a href="https://www.depop.com/" target="_blank" style="color:#4CAF50">depop.com</a><br>2. Press F12 → Console<br>3. Paste: <code>navigator.cookieStore.getAll().then(cookies => console.log(JSON.stringify(cookies, null, 2)))</code><br>4. Copy the output and send it to me</div>';
+
+      } catch (error) {
+        status.innerHTML = `<div class="error">❌ Error: ${error.message}</div>`;
+      }
+    };
+  </script>
+</body>
+</html>
